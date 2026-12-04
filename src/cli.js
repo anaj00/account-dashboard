@@ -6,8 +6,14 @@ import os from "node:os"
 import path from "node:path"
 import process from "node:process"
 import readline from "node:readline"
+import { cliCommand } from "./commands.js"
+import { listSessions, resumeSavedSession, resumeSession, sessionFolder, sessionLabel } from "./sessions.js"
+import { legacyOpenCodeValue, listOpenCodeCredentials, openCodeApi } from "./opencode.js"
 
 const NAME = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/
+const CODEX_OAUTH_TOKEN_URL = "https://auth.openai.com/oauth/token"
+const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
+const TOKEN_REFRESH_WINDOW_MS = 5 * 60 * 1000
 
 export function resolvePaths(env = process.env, home = os.homedir()) {
   const codexHome = env.CODEX_HOME || path.join(home, ".codex")
@@ -18,7 +24,6 @@ export function resolvePaths(env = process.env, home = os.homedir()) {
 function resolveOpenCodePaths(env = process.env, home = os.homedir()) {
   const dataHome = env.XDG_DATA_HOME || path.join(home, ".local", "share")
   return {
-    auth: env.OPENCODE_AUTH_FILE || path.join(dataHome, "opencode", "auth.json"),
     accounts: env.OPENCODE_ACCOUNT_HOME || path.join(dataHome, "opencode", "accounts"),
   }
 }
@@ -115,17 +120,97 @@ function findClaim(value, wanted) {
   return null
 }
 
-export async function fetchAccountLimits(auth, fetchImpl = globalThis.fetch) {
-  const token = findString(auth, ["access_token", "accesstoken"])
-  if (!token) throw new Error("No Codex OAuth access token; run 'codex login' and save this account again")
-  const accountId = findString(auth, ["account_id", "accountid", "chatgpt_account_id"]) || findClaim(auth, ["account_id", "accountid", "chatgpt_account_id"])
-  const headers = { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": "codex-account-switcher-local/0.1" }
-  if (accountId) headers["ChatGPT-Account-Id"] = accountId
-  const response = await fetchImpl("https://chatgpt.com/backend-api/wham/usage", {
-    method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(15_000),
-  })
+function findTokenRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null
+  if (Object.keys(value).some((key) => ["access_token", "accesstoken"].includes(key.toLowerCase()))) return value
+  for (const child of Object.values(value)) {
+    const nested = findTokenRecord(child)
+    if (nested) return nested
+  }
+  return null
+}
+
+function credentialKey(record, aliases, fallback) {
+  return Object.keys(record).find((key) => aliases.includes(key.toLowerCase())) || fallback
+}
+
+function authAccountId(auth) {
+  return findString(auth, ["account_id", "accountid", "chatgpt_account_id"]) || findClaim(auth, ["account_id", "accountid", "chatgpt_account_id"])
+}
+
+async function refreshAccountTokens(auth, fetchImpl) {
+  const tokens = findTokenRecord(auth)
+  const refreshKey = tokens && credentialKey(tokens, ["refresh_token", "refreshtoken"], "refresh_token")
+  const refreshToken = refreshKey ? tokens[refreshKey] : null
+  if (typeof refreshToken !== "string" || !refreshToken) return false
+
+  let response
+  try {
+    response = await fetchImpl(CODEX_OAUTH_TOKEN_URL, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({ grant_type: "refresh_token", client_id: CODEX_OAUTH_CLIENT_ID, refresh_token: refreshToken }),
+      redirect: "error",
+      signal: AbortSignal.timeout(15_000),
+    })
+  } catch {
+    return false
+  }
+  if (!response.ok) return false
+
+  let data
+  try { data = await response.json() } catch { return false }
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false
+  const accessToken = findString(data, ["access_token", "accesstoken"])
+  if (!accessToken || !tokens) return false
+
+  const previousAccountId = authAccountId(auth)
+  const refreshedAccountId = authAccountId(data)
+  if (previousAccountId && refreshedAccountId && previousAccountId !== refreshedAccountId) return false
+
+  tokens[credentialKey(tokens, ["access_token", "accesstoken"], "access_token")] = accessToken
+  const idToken = findString(data, ["id_token", "idtoken"])
+  if (idToken) tokens[credentialKey(tokens, ["id_token", "idtoken"], "id_token")] = idToken
+  const rotatedRefreshToken = findString(data, ["refresh_token", "refreshtoken"])
+  if (rotatedRefreshToken) tokens[refreshKey] = rotatedRefreshToken
+  auth.last_refresh = new Date().toISOString()
+  return true
+}
+
+export async function fetchAccountLimits(auth, fetchImpl = globalThis.fetch, persistAuth = async () => {}) {
+  let token = findString(auth, ["access_token", "accesstoken"])
+  if (!token) throw new Error("No Codex OAuth access token; sign in to this profile's dedicated CODEX_HOME with 'codex-isolated login', then save the profile again")
+  const tokenClaims = jwtClaims(token)
+  const refreshToken = findString(auth, ["refresh_token", "refreshtoken"])
+  let refreshAttempted = false
+  if (refreshToken && Number.isFinite(tokenClaims?.exp) && tokenClaims.exp * 1000 <= Date.now() + TOKEN_REFRESH_WINDOW_MS) {
+    refreshAttempted = true
+    if (await refreshAccountTokens(auth, fetchImpl)) {
+      await persistAuth(auth)
+      token = findString(auth, ["access_token", "accesstoken"])
+    }
+  }
+
+  const requestUsage = () => {
+    const headers = { Authorization: `Bearer ${token}`, Accept: "application/json", "User-Agent": "codex-account-switcher-local/0.1" }
+    const accountId = authAccountId(auth)
+    if (accountId) headers["ChatGPT-Account-Id"] = accountId
+    return fetchImpl("https://chatgpt.com/backend-api/wham/usage", {
+      method: "GET", headers, redirect: "error", signal: AbortSignal.timeout(15_000),
+    })
+  }
+
+  let response = await requestUsage()
+  if (!response.ok && (response.status === 401 || response.status === 403) && !refreshAttempted && refreshToken) {
+    refreshAttempted = true
+    if (await refreshAccountTokens(auth, fetchImpl)) {
+      await persistAuth(auth)
+      token = findString(auth, ["access_token", "accesstoken"])
+      response = await requestUsage()
+    }
+  }
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) throw new Error(`Codex login expired or unauthorized (${response.status}); run 'codex login' and save again with --force`)
+    if (response.status === 401 || response.status === 403) throw new Error(`Codex login expired or unauthorized (${response.status}); sign in to this profile's dedicated CODEX_HOME with 'codex-isolated login' (do not log out of other profiles), then save it again with 'codex-account save <name> --force'`)
     throw new Error(`Codex usage service returned HTTP ${response.status}`)
   }
   const data = await response.json()
@@ -277,10 +362,6 @@ export function formatLimits(snapshot) {
 }
 
 function ansi(code, text) { return `\x1b[${code}m${text}\x1b[0m` }
-function visibleLength(text) { return text.replace(/\x1b\[[0-9;]*m/g, "").length }
-function pad(text, width) { return text + " ".repeat(Math.max(0, width - visibleLength(text))) }
-function clip(text, width) { return visibleLength(text) <= width ? text : `${text.slice(0, Math.max(0, width - 1))}…` }
-
 function quotaWindows(snapshot) {
   if (!snapshot) return []
   const source = snapshot.limits?.rate_limit ?? snapshot.limits
@@ -301,148 +382,264 @@ function quotaWindows(snapshot) {
   return result
 }
 
-function tuiQuotaLines(snapshot, width, selected) {
-  const available = Math.max(30, width - 4)
-  const barWidth = Math.max(8, Math.min(20, available - (available >= 58 ? 36 : 25)))
-  const windows = quotaWindows(snapshot)
-  if (!windows.length) return [ansi("2", "usage unavailable")]
+function viewWidth(terminalWidth) {
+  return Math.max(1, Math.min(112, terminalWidth - 1))
+}
+
+function clip(text, width) {
+  const characters = Array.from(String(text).replace(/[\p{Cc}\p{Cf}]/gu, " "))
+  if (characters.length <= width) return characters.join("")
+  return width > 0 ? `${characters.slice(0, width - 1).join("")}…` : ""
+}
+
+// Use the terminal palette for state colors and the Herdr pink for focus.
+const accent = "38;2;220;140;195"
+const info = "94"
+const success = "32"
+const warning = "33"
+const failure = "31"
+const selectedRow = "1;7"
+
+const tabLabels = { sessions: "Sessions", codex: "Usage", opencode: "OpenCode" }
+
+const tabs = Object.keys(tabLabels)
+
+function dashboardHeader(tab, width, status) {
+  const title = "Account Dashboard"
+  const available = width - title.length - 2
+  const identity = status.length <= available ? `  ${ansi("1", status)}` : ""
+  const navigation = tabs.map((id, index) => {
+    const label = ` ${index + 1} ${tabLabels[id]} `
+    return id === tab ? ansi(`1;${accent}`, label) : label
+  })
+  return [
+    ansi(`1;${accent}`, clip(title, width)) + identity,
+    width >= 36 ? navigation.join(" ") : navigation[tabs.indexOf(tab)],
+    ...(identity ? [] : [ansi("1", clip(status, width))]),
+    ansi("2", "─".repeat(width)),
+  ]
+}
+
+function dashboardFooter(width, actions, message) {
+  const available = Math.max(1, width - 2)
+  const lines = [ansi("2", "─".repeat(width))]
+  if (message) {
+    const tone = message.startsWith("Error:") ? failure : message.startsWith("Delete saved") ? warning : info
+    lines.push(`  ${ansi(`1;${tone}`, clip(message, available))}`)
+  }
+  let line = []
+  let length = 0
+  for (const [key, action] of actions) {
+    const item = clip(`${key} ${action}`, available)
+    const itemLength = Array.from(item).length
+    if (line.length && length + itemLength + 2 > available) {
+      lines.push(`  ${line.join("  ")}`)
+      line = []
+      length = 0
+    }
+    const keyLength = key.length
+    line.push(ansi(`1;${info}`, item.slice(0, keyLength)) + item.slice(keyLength))
+    length += itemLength + (line.length > 1 ? 2 : 0)
+  }
+  if (line.length) lines.push(`  ${line.join("  ")}`)
+  return lines
+}
+
+function drawList(rows, selected, height, render) {
+  const size = Math.max(1, height)
+  const start = Math.max(0, Math.min(selected - Math.floor(size / 2), rows.length - size))
+  return rows.slice(start, start + size).map((row, index) => render(row, start + index === selected))
+}
+
+function listRow(name, detail, selected, width, titleTone = "", detailTone = info) {
+  const available = Math.max(1, width - 4)
+  const suffix = detail && available >= 28 ? clip(detail, Math.floor(available * 0.42)) : ""
+  const separator = suffix ? " · " : ""
+  const title = clip(name, available - Array.from(suffix).length - separator.length)
+  const marker = selected ? ansi(`1;${accent}`, "›") : " "
+  if (selected) {
+    const line = ` ${title}${separator}${suffix} `
+    const padding = " ".repeat(Math.max(0, width - 1 - Array.from(line).length))
+    return marker + ansi(selectedRow, line + padding)
+  }
+  const label = ansi(titleTone ? `1;${titleTone}` : "1", title)
+  return `${marker} ${label}${separator}${suffix ? ansi(detailTone, suffix) : ""}`
+}
+
+function quotaColor(left) {
+  return left <= 15 ? failure : left <= 50 ? warning : success
+}
+
+function quotaDetails(row, width) {
+  if (row.error) {
+    return [
+      `  ${ansi(`1;${warning}`, "Usage unavailable")}`,
+      `  ${clip(row.error, width - 2)}`,
+    ]
+  }
+  const windows = quotaWindows(row.snapshot)
   const lines = []
+  const longestLabel = Math.min(20, Math.max(0, ...windows.map(([label]) => label.length)))
   for (const [label, window] of windows) {
     const used = usagePercent(window)
-    if (used === null) lines.push(`${label.padEnd(9)} ${ansi("2", "usage unknown")}`)
-    else {
-      const left = Math.round(100 - used)
-      const filled = Math.round((used / 100) * barWidth)
-      const meter = `[${"\u2588".repeat(filled)}${"\u2591".repeat(barWidth - filled)}]`
-      const color = left <= 15 ? "31" : left <= 50 ? "33" : "32"
-      const detail = available >= 58 ? `${left}% left · ${Math.round(used)}% used` : `${left}% left`
-      lines.push(clip(`${label.padEnd(9)} ${ansi(color, meter)}  ${selected ? ansi("37", detail) : ansi("2", detail)}`, available))
-    }
+    const left = used === null ? null : Math.round(100 - used)
+    const remaining = left === null ? "Usage unknown" : `${left}% left`
     const countdown = resetCountdown(window)
-    if (countdown) lines.push(`${" ".repeat(10)}${ansi("2", countdown)}`)
+    const inlineReset = countdown && width >= 62
+    const meterWidth = left !== null && width >= 36 ? (width >= 55 ? 12 : 6) : 0
+    const detailWidth = remaining.length + (inlineReset ? countdown.length + 3 : 0)
+    const labelWidth = Math.min(longestLabel, width - 6 - detailWidth - (meterWidth ? meterWidth + 4 : 0))
+    const title = clip(label, labelWidth).padEnd(Math.max(0, labelWidth))
+    const meter = meterWidth ? `  ${ansi(quotaColor(left), bar(left, meterWidth))}` : ""
+    const trailing = inlineReset ? ` · ${ansi(info, countdown)}` : ""
+    const amount = ansi(left === null ? "1" : `1;${quotaColor(left)}`, remaining)
+    if (width >= 28) lines.push(`    ${title}${meter}  ${amount}${trailing}`)
+    else lines.push(`  ${clip(`${label} ${remaining}`, width - 2)}`)
+    if (countdown && !inlineReset) lines.push(`    ${ansi(info, clip(countdown, width - 4))}`)
   }
-  const credits = resetCredits(snapshot)
+  const credits = resetCredits(row.snapshot)
   if (credits) {
     const total = Number.isFinite(credits.total) ? `${credits.total} banked` : "banked count unavailable"
     const applicable = Number.isFinite(credits.applicable) ? `${credits.applicable} usable now` : "usable count unavailable"
-    lines.push(ansi("2", `Reset credits: ${total} · ${applicable}`))
+    lines.push(`  ${ansi(info, clip(`Reset credits: ${total} · ${applicable}`, width - 2))}`)
   }
+  if (!lines.length) lines.push(`  ${ansi("2", row.loading ? "Refreshing usage…" : "Usage unavailable")}`)
   return lines
 }
 
-function quotaHealth(row) {
-  if (row.error) return ["33", "Usage unavailable"]
-  if (row.loading) return ["2", "Refreshing…"]
-  const window = quotaWindows(row.snapshot)[0]?.[1]
-  const used = usagePercent(window)
-  if (used === null || used === undefined) return ["2", "status unavailable"]
-  const left = Math.round(100 - used)
-  if (left <= 15) return ["31", `${left}% left`]
-  if (left <= 50) return ["33", `${left}% left`]
-  return ["32", `${left}% left`]
+function usageAccountAt(starts, offset) {
+  const next = starts.findIndex((start) => start > offset)
+  return next < 0 ? starts.length - 1 : next - 1
 }
 
-function detailsFor(row, provider, width) {
-  if (!row) return [ansi("2", "Select an account to view details.")]
+function accountDashboard(rows, selected, message, terminalWidth, provider, height, confirmingDelete, showHelp, scrollOffset) {
+  const width = viewWidth(terminalWidth)
+  const active = rows.find((row) => row.active)
+  const status = active ? `Signed in as ${active.name}` : "No saved login active"
+  const header = dashboardHeader(provider, width, status)
+  const actions = [["↑↓", "select"], ["Enter", "switch"], ["?", "keys"], ["Q", "quit"]]
+  if (showHelp) {
+    actions.push(["Tab", "next tab"], ["O", "sign in"], ["A", "save login"])
+    if (provider === "codex") actions.push(["R", "refresh"])
+    actions.push(["D", "delete"])
+  }
+  let footer = dashboardFooter(width, confirmingDelete ? [["Y", "confirm deletion"], ["N / Esc", "cancel"]] : actions, message)
+  if (!rows.length) {
+    const empty = message === "Loading…" ? "" : "No saved accounts. Press O to sign in or A to save your login."
+    return { screen: [...header, `  ${clip(empty, width - 2)}`, ...footer].join("\n") }
+  }
+
+  const nameOf = (row) => row.active ? `${row.name} · Active` : row.name
   if (provider === "opencode") {
-    return [
-      ansi("1;37", row.name),
-      "",
-      row.active ? ansi("32", "● Active in OpenCode") : ansi("2", "○ Saved OpenCode profile"),
-      "",
-      ansi("2", "Enter switches the active credential."),
-      ansi("2", "Restart OpenCode after switching."),
-    ]
+    const body = drawList(rows, selected, height - header.length - footer.length, (row, highlighted) =>
+      listRow(nameOf(row), "", highlighted, width, row.active ? success : ""),
+    )
+    return { screen: [...header, ...body, ...footer].join("\n") }
   }
-  if (row.error) return [ansi("1;37", row.name), "", ansi("33", "Usage unavailable"), ansi("2", clip(row.error, width))]
-  const windows = quotaWindows(row.snapshot)
-  if (!windows.length) return [ansi("1;37", row.name), "", ansi("2", "No quota information returned.")]
-  const [label, primary] = windows[0]
-  const used = usagePercent(primary)
-  const left = used === null ? null : Math.round(100 - used)
-  const barWidth = Math.max(10, Math.min(24, width - 16))
-  const filled = used === null ? 0 : Math.round((used / 100) * barWidth)
-  const meter = `[${"\u2588".repeat(filled)}${"\u2591".repeat(barWidth - filled)}]`
-  const color = left === null ? "2" : left <= 15 ? "31" : left <= 50 ? "33" : "32"
-  const lines = [
-    ansi("1;37", row.name),
-    row.active ? ansi("32", "● Active Codex login") : ansi("2", "○ Saved Codex profile"),
-    "",
-    ansi("2", label.toUpperCase()),
-    left === null ? ansi("2", "Usage unknown") : ansi(`1;${color}`, `${left}% remaining`),
-    ansi(color, meter),
-  ]
-  const reset = resetCountdown(primary)
-  if (reset) lines.push(ansi("2", reset))
-  if (windows.length > 1) lines.push("", ansi("2", `+ ${windows.length - 1} additional limit${windows.length === 2 ? "" : "s"} available`))
-  return lines
+
+  const starts = []
+  const lines = []
+  for (const [index, row] of rows.entries()) {
+    if (index) lines.push("")
+    starts.push(lines.length)
+    lines.push(listRow(nameOf(row), "", index === selected, width, row.active ? success : ""), ...quotaDetails(row, width))
+  }
+
+  let pageSize = Math.max(1, height - header.length - footer.length)
+  if (lines.length > pageSize && !confirmingDelete) {
+    footer = dashboardFooter(width, [["PgUp/Dn", "scroll"], ...actions], message)
+    pageSize = Math.max(1, height - header.length - footer.length)
+  }
+  const hasOverflow = lines.length > pageSize
+  // Reserve space for the account heading if a page starts inside its quota details.
+  const visibleLines = hasOverflow ? Math.max(1, pageSize - 1) : pageSize
+  const maxOffset = Math.max(0, lines.length - visibleLines)
+  const selectedStart = starts[selected] ?? 0
+  const offset = Math.max(0, Math.min(maxOffset, scrollOffset ?? (selectedStart < visibleLines ? 0 : selectedStart)))
+  const body = lines.slice(offset, offset + visibleLines)
+  const firstAccount = usageAccountAt(starts, offset)
+  if (starts[firstAccount] < offset && pageSize > visibleLines) {
+    body.unshift(listRow(nameOf(rows[firstAccount]), "continued", selected === firstAccount, width, rows[firstAccount].active ? success : ""))
+  }
+  return {
+    screen: [...header, ...body, ...footer].join("\n"),
+    viewport: { starts, offset, visibleLines, maxOffset },
+  }
 }
 
-function buildStackedDashboard(rows, selected, message, width, provider, tabs, summary) {
-  const lines = [
-    width < 55 ? tabs : `${tabs}   ${ansi("2", summary)}`,
-    ...(width < 55 ? [ansi("2", summary)] : []),
-    ansi("2", provider === "codex" ? "fresh quota · no tokens shown or stored" : "local switching · credentials remain in OpenCode storage"),
-    "",
-  ]
-  if (!rows.length) lines.push(ansi("2", "  No saved accounts. Press a to save the current login."), "")
-  for (let index = 0; index < rows.length; index++) {
-    const row = rows[index]; const isSelected = index === selected
-    const marker = isSelected ? ansi("1;36", "›") : " "
-    const name = ansi(isSelected ? "1;37" : "37", row.name)
-    const active = row.active ? `  ${ansi("32", "● active")}` : ""
-    lines.push(`${marker} ${name}${active}`)
-    if (provider === "codex") {
-      if (row.loading) lines.push(`    ${ansi("2", "refreshing usage…")}`)
-      else if (row.error) {
-        lines.push(`    ${ansi("33", "Usage unavailable")}`)
-        lines.push(`    ${ansi("2", clip(row.error, Math.max(20, width - 8)))}`)
-      }
-      else for (const line of tuiQuotaLines(row.snapshot, width, isSelected)) lines.push(`    ${line}`)
-    }
-    else lines.push(`    ${ansi("2", row.active ? "currently selected in OpenCode" : "saved local profile")}`)
-    lines.push("")
-  }
-  lines.push(ansi("2", "←→ tabs   ↑↓ move   enter switch"), ansi("2", provider === "opencode" ? "o login    a save    d delete   q quit" : "r refresh  a add     d delete   q quit"))
-  if (message) lines.push("", ansi("36", `  ${clip(message, width - 2)}`))
-  return lines.join("\n")
+export function buildDashboard(rows, selected = 0, message = "", terminalWidth = 80, provider = "codex", height = 24, confirmingDelete = false, showHelp = false, scrollOffset = null) {
+  return accountDashboard(rows, selected, message, terminalWidth, provider, height, confirmingDelete, showHelp, scrollOffset).screen
 }
 
-export function buildDashboard(rows, selected = 0, message = "", terminalWidth = 80, provider = "codex") {
-  const width = Math.max(38, Math.min(112, terminalWidth - 1))
-  const activeCount = rows.filter((row) => row.active).length
-  const codexTab = provider === "codex" ? ansi("30;46", " CODEX ") : ansi("2", " Codex ")
-  const openCodeTab = provider === "opencode" ? ansi("30;46", " OPENCODE ") : ansi("2", " OpenCode ")
-  const tabs = `${codexTab}  ${openCodeTab}`
-  const summary = `${rows.length} saved · ${activeCount ? "active login found" : "no active login"}`
-  return buildStackedDashboard(rows, selected, message, width, provider, tabs, summary)
-
-  /* Wide split-pane layout retained below temporarily for easy recovery.
-  const leftWidth = Math.max(24, Math.min(32, Math.floor(width * 0.34)))
-  const rightWidth = width - leftWidth - 3
-  const selectedRow = rows[selected]
-  const left = [ansi("1;36", "ACCOUNTS")]
-  if (!rows.length) left.push(ansi("2", "No saved accounts."))
-  for (let index = 0; index < rows.length; index++) {
-    const row = rows[index]; const active = row.active ? " ●" : ""
-    const health = provider === "codex" ? quotaHealth(row) : [row.active ? "32" : "2", row.active ? "active" : "saved"]
-    const prefix = index === selected ? ansi("1;36", "›") : " "
-    const account = clip(`${prefix} ${row.name}${active}`, leftWidth - 1)
-    left.push(index === selected ? ansi("46;30", pad(account, leftWidth)) : pad(account, leftWidth))
-    left.push(`  ${ansi(health[0], health[1])}`)
+function sessionQuotaLines(usage, width, compact) {
+  if (!usage) return []
+  const title = ansi("1", compact ? "Usage" : "Active usage")
+  const windows = quotaWindows(usage.snapshot).slice(0, 2)
+  const status = usage.loading ? "Checking…" : usage.noLogin ? "No saved login" : "Unavailable"
+  if (!windows.length) {
+    const statusText = ansi(usage.loading ? info : warning, clip(status, width - (compact ? 7 : 0)))
+    return compact ? [`${title}  ${statusText}`] : [title, statusText]
   }
-  const right = [ansi("1;36", provider === "codex" ? "QUOTA & STATUS" : "OPEN CODE STATUS"), "", ...detailsFor(selectedRow, provider, rightWidth - 2)]
-  const height = Math.max(left.length, right.length, 8)
-  const lines = [
-    `${tabs}   ${ansi("2", summary)}`,
-    ansi("2", provider === "codex" ? "fresh quota · no tokens shown or stored" : "local switching · credentials remain in OpenCode storage"),
-    ansi("2;36", `${"─".repeat(leftWidth)}┬${"─".repeat(rightWidth)}`),
+  if (compact) {
+    const summary = windows.map(([label, window]) => {
+      const used = usagePercent(window)
+      return used === null ? `${label} unknown` : `${label} ${Math.round(100 - used)}% left`
+    }).join(" · ")
+    return [`${title}  ${clip(summary, width - 7)}`]
+  }
+  return [title, ...windows.flatMap(([label, window]) => {
+    const used = usagePercent(window)
+    const left = used === null ? null : Math.round(100 - used)
+    const value = left === null ? "Unknown" : `${left}% left`
+    const caption = `${clip(label, width - value.length - 2)}  ${ansi(left === null ? "1" : `1;${quotaColor(left)}`, value)}`
+    if (left === null) return [caption]
+    const meter = ansi(quotaColor(left), bar(left, 9))
+    const countdown = resetCountdown(window)
+    return [caption, countdown ? `${meter}  ${ansi(info, clip(countdown, width - 13))}` : meter]
+  })]
+}
+
+function joinSessionColumns(list, usage, listWidth) {
+  return Array.from({ length: Math.max(list.length, usage.length) }, (_, index) => {
+    const line = list[index] ?? ""
+    const visible = line.replace(/\x1b\[[0-9;]*m/g, "")
+    const gap = " ".repeat(Math.max(0, listWidth - Array.from(visible).length))
+    return `${line}${gap} ${ansi("2", "│")} ${usage[index] ?? ""}`.trimEnd()
+  })
+}
+
+export function buildSessionDashboard(rows, selected, message, search, terminalWidth, height, activeName, showHelp = false, usage = null) {
+  const width = viewWidth(terminalWidth)
+  const count = `${rows.length} ${rows.length === 1 ? "session" : "sessions"}`
+  const status = activeName ? `Resume as ${activeName}` : "Resume with current Codex login"
+  const header = dashboardHeader("sessions", width, status)
+  const row = rows[selected]
+  const actions = [
+    ["↑↓", "select"], ["Enter", row?.archived ? "restore & resume" : "resume"],
+    ["S", "search"], ["?", "keys"], ["Q", "quit"],
   ]
-  for (let index = 0; index < height; index++) lines.push(`${pad(left[index] || "", leftWidth)}${ansi("2;36", "│")}${pad(right[index] || "", rightWidth)}`)
-  lines.push(ansi("2;36", `${"─".repeat(leftWidth)}┴${"─".repeat(rightWidth)}`))
-  lines.push(ansi("2", "←→ tabs   ↑↓ navigate   enter switch   r refresh   a add   d delete   q quit"))
-  if (message) lines.push("", ansi("36", `  ${clip(message, width - 2)}`))
-  return lines.join("\n") */
+  if (showHelp) actions.push(["Tab", "next tab"], ["R", "refresh"])
+  const footer = dashboardFooter(width, actions, message)
+  const sideWidth = usage && width >= 76 ? 29 : 0
+  const listWidth = sideWidth ? width - sideWidth - 3 : width
+  const quota = sessionQuotaLines(usage, sideWidth || width - 2, !sideWidth)
+  const summary = search ? `${count} · Search “${search}”` : count
+  const body = [`  ${clip(summary, listWidth - 2)}`]
+  const bodyHeight = height - header.length - footer.length
+  if (row && bodyHeight >= 3) body.push("")
+  const showFooterQuota = !sideWidth && quota.length && bodyHeight > body.length + 1
+  const showFolder = row && bodyHeight >= body.length + (showFooterQuota ? 4 : 3)
+  const listHeight = bodyHeight - body.length - (showFolder ? 2 : 0) - (showFooterQuota ? 1 : 0)
+  body.push(...drawList(rows, selected, listHeight, (session, highlighted) => {
+    const folder = path.basename(sessionFolder(session)) || sessionFolder(session)
+    const title = session.archived ? `[Archived] ${sessionLabel(session)}` : sessionLabel(session)
+    return listRow(title, folder, highlighted, listWidth, session.archived ? warning : "")
+  }))
+  if (showFolder) body.push("", `  ${ansi(`1;${info}`, "Folder")} ${clip(sessionFolder(row), listWidth - 9)}`)
+  else if (!row && message !== "Loading…") body.push(`  ${clip(search ? "No matching sessions." : "No saved sessions.", listWidth - 2)}`)
+  if (showFooterQuota) body.push(`  ${quota[0]}`)
+  const content = sideWidth ? joinSessionColumns(body, quota.slice(0, Math.max(1, bodyHeight)), listWidth) : body
+  return [...header, ...content, ...footer].join("\n")
 }
 
 async function promptLine(question, stdin, stdout) {
@@ -452,21 +649,38 @@ async function promptLine(question, stdin, stdout) {
   const answer = await new Promise((resolve) => reader.question("", resolve))
   reader.close()
   if (stdin.isTTY) stdin.setRawMode(true)
+  // Closing readline pauses its input; hand it back to the dashboard's key handler.
+  stdin.resume()
   stdout.write("\x1b[?25l")
   return answer.trim()
 }
 
-async function runOpenCodeLogin(stdin, stdout) {
+export async function loginCodexAccount(paths, name, spawnImpl = spawn) {
+  const dir = accountDir(paths.accounts, name)
+  const file = path.join(dir, "auth.json")
+  try { await fsp.lstat(file); throw new Error(`Account '${name}' already exists`) }
+  catch (error) { if (error.code !== "ENOENT") throw error }
+  const codexHome = path.join(paths.codexHome, name)
+  await privateDir(codexHome)
+  const { command, args } = cliCommand("codex")
+  await new Promise((resolve, reject) => {
+    const child = spawnImpl(command, [...args, "-c", 'cli_auth_credentials_store="file"', "login"], {
+      stdio: "inherit", env: { ...process.env, CODEX_HOME: codexHome },
+    })
+    child.once("error", (error) => reject(error.code === "ENOENT" ? new Error("Codex is not installed or is not on PATH") : error))
+    child.once("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(`Codex login ${signal ? `interrupted (${signal})` : `exited with code ${code}`}`)))
+  })
+  const auth = validateAuth(await readJson(path.join(codexHome, "auth.json")), `Codex login '${name}'`)
+  await atomicJson(file, auth)
+  await switchCodex(paths, name)
+}
+
+async function withLoginTerminal(stdin, stdout, login) {
   stdin.setRawMode(false)
   stdin.pause()
   stdout.write("\x1b[?25h\x1b[?1049l")
   try {
-    const command = process.platform === "win32" ? "opencode.cmd" : "opencode"
-    await new Promise((resolve, reject) => {
-      const child = spawn(command, ["auth", "login"], { stdio: "inherit" })
-      child.once("error", (error) => reject(error.code === "ENOENT" ? new Error("OpenCode is not installed or is not on PATH") : error))
-      child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`OpenCode login exited with code ${code}`)))
-    })
+    await login()
   } finally {
     stdout.write("\x1b[?1049h\x1b[?25l")
     stdin.setRawMode(true)
@@ -474,59 +688,196 @@ async function runOpenCodeLogin(stdin, stdout) {
   }
 }
 
-export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = process.stdin, stdout = process.stdout) {
+async function runOpenCodeLogin(stdin, stdout) {
+  await withLoginTerminal(stdin, stdout, () => new Promise((resolve, reject) => {
+    const { command, args } = cliCommand("opencode")
+    const child = spawn(command, [...args, "auth", "login"], { stdio: "inherit" })
+    child.once("error", (error) => reject(error.code === "ENOENT" ? new Error("OpenCode is not installed or is not on PATH") : error))
+    child.once("exit", (code) => code === 0 ? resolve() : reject(new Error(`OpenCode login exited with code ${code}`)))
+  }))
+}
+
+export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = process.stdin, stdout = process.stdout, initialTab = "sessions") {
   if (!stdin.isTTY || !stdout.isTTY) throw new Error("The terminal UI requires an interactive terminal")
   readline.emitKeypressEvents(stdin)
   stdin.setRawMode(true)
   stdin.resume()
   stdout.write("\x1b[?1049h\x1b[?25l")
   const openCodePaths = resolveOpenCodePaths(process.env, os.homedir())
-  let selected = 0; let rows = []; let message = ""; let provider = "codex"
-  const draw = () => stdout.write(`\x1b[H\x1b[2J${buildDashboard(rows, selected, message, stdout.columns || 80, provider)}`)
+  let selected = 0; let rows = []; let message = ""; let provider = initialTab
+  let pendingDelete = null
+  let search = ""
+  let sessions = []
+  let sessionLogin
+  let sessionUsage = { loading: true }
+  let usageVersion = 0
+  const pendingUsage = new Map()
+  let showHelp = false
+  let usageScroll = null
+  let viewport
+  const filterSessions = () => sessions.filter((session) =>
+    `${sessionLabel(session)} ${sessionFolder(session)} ${session.id}`.toLowerCase().includes(search.toLowerCase()),
+  )
+  const draw = () => {
+    const width = stdout.columns || 80
+    const height = stdout.rows || 24
+    if (provider === "sessions") {
+      const screen = buildSessionDashboard(rows, selected, message, search, width, height, sessionLogin, showHelp, sessionUsage)
+      stdout.write(`\x1b[H\x1b[2J${screen}`)
+    } else {
+      const view = accountDashboard(rows, selected, message, width, provider, height, Boolean(pendingDelete), showHelp, usageScroll)
+      viewport = view.viewport
+      stdout.write(`\x1b[H\x1b[2J${view.screen}`)
+    }
+  }
+  const fetchUsage = (authFile, auth) => {
+    if (!pendingUsage.has(authFile)) {
+      pendingUsage.set(authFile, fetchAccountLimits(auth, fetchImpl, () => atomicJson(authFile, auth))
+        .finally(() => pendingUsage.delete(authFile)))
+    }
+    return pendingUsage.get(authFile)
+  }
+  const refreshSessionUsage = async (name) => {
+    const version = ++usageVersion
+    let usage = { noLogin: true }
+    if (name) {
+      const authFile = path.join(accountDir(paths.accounts, name), "auth.json")
+      try {
+        const saved = validateAuth(await readJson(authFile), authFile)
+        usage = { snapshot: await fetchUsage(authFile, saved) }
+      } catch {
+        usage = {}
+      }
+    }
+    if (version !== usageVersion || provider !== "sessions") return
+    sessionUsage = usage
+    if (stdin.isRaw) draw()
+  }
   const load = async () => {
-    if (provider === "opencode") rows = await loadOpenCodeRows(openCodePaths)
+    if (provider === "sessions") {
+      sessions = await listSessions(paths.codexHome)
+      const active = await readJson(paths.auth, null).catch(() => null)
+      const name = active ? await currentName(paths, active).catch(() => null) : null
+      if (name !== sessionLogin) sessionUsage = { loading: true }
+      sessionLogin = name
+      rows = filterSessions()
+      void refreshSessionUsage(name)
+    } else if (provider === "opencode") rows = await loadOpenCodeRows(openCodePaths)
     else {
       const activeAuth = await readJson(paths.auth, null)
       const all = await names(paths.accounts)
       rows = await Promise.all(all.map(async (name) => {
-        const auth = validateAuth(await readJson(path.join(accountDir(paths.accounts, name), "auth.json")), `account '${name}'`)
+        const authFile = path.join(accountDir(paths.accounts, name), "auth.json")
+        const auth = validateAuth(await readJson(authFile), `account '${name}'`)
         const active = activeAuth ? sameAccount(auth, activeAuth) : false
-        try { return { name, active, snapshot: await fetchAccountLimits(auth, fetchImpl), provider: "codex" } }
+        try { return { name, active, snapshot: await fetchUsage(authFile, auth), provider: "codex" } }
         catch (error) { return { name, active, error: error.message, provider: "codex" } }
       }))
     }
-    selected = Math.min(selected, Math.max(0, rows.length - 1))
+    selected = Math.max(0, Math.min(selected, rows.length - 1))
     draw()
   }
+  const redraw = () => { if (stdin.isRaw) draw() }
   const cleanup = () => {
+    usageVersion++
+    stdout.off("resize", redraw)
     stdin.setRawMode(false); stdin.pause(); stdout.write("\x1b[?25h\x1b[?1049l")
   }
   try {
-    draw(); await load()
+    stdout.on("resize", redraw)
+    message = "Loading…"
+    draw()
+    message = ""
+    await load()
     await new Promise((resolve, reject) => {
       let busy = false
       const handle = async (_text, key) => {
         if (busy) return
         try {
           if (key.name === "q" || (key.ctrl && key.name === "c")) { stdin.off("keypress", handle); resolve(); return }
-          if (key.name === "tab" || key.name === "left" || key.name === "right") { busy = true; provider = provider === "codex" ? "opencode" : "codex"; selected = 0; message = ""; await load(); busy = false }
-          else if (key.name === "up" || key.name === "k") selected = Math.max(0, selected - 1)
-          else if (key.name === "down" || key.name === "j") selected = Math.min(rows.length - 1, selected + 1)
-           else if (key.name === "r") { busy = true; message = "Refreshing every saved account…"; draw(); await load(); message = "Usage refreshed."; busy = false }
-          else if (key.name === "o" && provider === "opencode") {
+          if (pendingDelete) {
+            const { name, provider: deleteProvider } = pendingDelete
+            if (key.name === "y") {
+              busy = true
+              pendingDelete = null
+              if (deleteProvider === "opencode") await fsp.unlink(path.join(openCodePaths.accounts, `${name}.json`))
+              else await fsp.rm(accountDir(paths.accounts, name), { recursive: true })
+              message = `Deleted saved profile '${name}'. Active login unchanged.`
+              await load()
+              busy = false
+            } else if (key.name === "n" || key.name === "escape") {
+              pendingDelete = null
+              message = "Delete cancelled."
+            }
+            draw()
+            return
+          }
+          const directTab = /^[1-3]$/.test(key.name) ? tabs[Number(key.name) - 1] : null
+          if (_text === "?") {
+            showHelp = !showHelp
+          } else if (directTab || ["tab", "left", "right"].includes(key.name)) {
+            const direction = key.name === "left" || key.shift ? -1 : 1
+            const next = directTab || tabs[(tabs.indexOf(provider) + tabs.length + direction) % tabs.length]
+            if (next === provider) return
             busy = true
-            await runOpenCodeLogin(stdin, stdout)
-            message = "OpenCode login finished. Press A to save this login."
+            provider = next
+            usageScroll = null
+            selected = 0
+            rows = []
+            message = "Loading…"
+            draw()
+            message = ""
+            await load()
+            busy = false
+          } else if (["up", "k", "down", "j"].includes(key.name)) {
+            const direction = ["up", "k"].includes(key.name) ? -1 : 1
+            selected = Math.max(0, Math.min(rows.length - 1, selected + direction))
+            usageScroll = null
+          } else if (provider === "codex" && viewport && ["pageup", "pagedown"].includes(key.name)) {
+            const { offset, visibleLines, starts, maxOffset } = viewport
+            const shift = Math.max(1, visibleLines - 1) * (key.name === "pageup" ? -1 : 1)
+            usageScroll = Math.max(0, Math.min(maxOffset, offset + shift))
+            selected = usageAccountAt(starts, usageScroll)
+          } else if (key.name === "r") {
+            busy = true
+            message = "Refreshing…"
+            draw()
+            message = ""
+            await load()
+            busy = false
+          } else if (provider === "sessions") {
+            busy = true
+            if (key.name === "s") {
+              search = await promptLine("Search sessions (blank for all): ", stdin, stdout)
+              selected = 0
+              rows = filterSessions()
+            } else if (key.name === "return" && rows[selected]) {
+              const session = rows[selected]
+              await withLoginTerminal(stdin, stdout, () => resumeSavedSession(paths.codexHome, session))
+              await load()
+            }
+            busy = false
+          } else if (key.name === "o") {
+            busy = true
+            if (provider === "opencode") {
+              await runOpenCodeLogin(stdin, stdout)
+              message = "OpenCode login finished. Press A to save this login."
+            } else {
+              const name = await promptLine("Log in to Codex as (new account name, blank to cancel): ", stdin, stdout)
+              if (name) {
+                await withLoginTerminal(stdin, stdout, () => loginCodexAccount(paths, name))
+                message = `Codex login saved as '${name}' and activated. Restart codex-isolated.`
+              } else message = "Login cancelled."
+            }
             await load()
             busy = false
           }
           else if (key.name === "return" && rows[selected]) {
             busy = true
             const name = rows[selected].name
-            if (provider === "opencode") { await switchOpenCode(openCodePaths, name); message = `OpenCode switched to ${name}. Restart OpenCode.` }
+            if (provider === "opencode") { await switchOpenCode(openCodePaths, name); message = `OpenCode switched to ${name}.` }
             else {
-              const auth = validateAuth(await readJson(path.join(accountDir(paths.accounts, name), "auth.json")), `account '${name}'`)
-              await atomicJson(paths.auth, auth); await activate(paths, name); message = `Codex switched to ${name}. Completely restart Codex.`
+              await switchCodex(paths, name); message = `Codex switched to ${name}. Completely restart Codex.`
             }
             await load(); busy = false
           } else if (key.name === "a") {
@@ -548,16 +899,9 @@ export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = proces
             }
             busy = false
           } else if (key.name === "d" && rows[selected]) {
-            busy = true
             const name = rows[selected].name
-            const answer = await promptLine(`Type DELETE ${name} to confirm: `, stdin, stdout)
-            if (answer === `DELETE ${name}`) {
-              if (provider === "opencode") await fsp.unlink(path.join(openCodePaths.accounts, `${name}.json`))
-              else await fsp.rm(accountDir(paths.accounts, name), { recursive: true })
-              message = `Deleted saved profile '${name}'. Active login unchanged.`; await load()
-            }
-            else message = "Delete cancelled."
-            busy = false
+            pendingDelete = { name, provider }
+            message = `Delete saved ${provider === "codex" ? "Codex" : "OpenCode"} profile '${name}'? Y delete · N / Esc cancel`
           }
           draw()
         } catch (error) { busy = false; message = `Error: ${error.message}`; draw() }
@@ -607,30 +951,51 @@ async function openCodeNames(root) {
     .map((entry) => entry.name.slice(0, -5)).filter((name) => NAME.test(name)).sort()
 }
 
-async function loadOpenCodeRows(paths) {
-  const auth = await readJson(paths.auth, {})
-  const active = auth.openai
+function matchingOpenCodeCredential(saved, credentials) {
+  if (saved.credentialID) return credentials.find((entry) => entry.id === saved.credentialID)
+  return credentials.find((entry) => {
+    const left = authAccountId(saved); const right = authAccountId(entry.value)
+    if (left && right) return left === right
+    if (saved.refresh && saved.refresh === entry.value.refresh) return true
+    if (saved.access && saved.access === entry.value.access) return true
+    return saved.key && saved.key === entry.value.key
+  })
+}
+
+export async function loadOpenCodeRows(paths, api = openCodeApi) {
+  const credentials = await listOpenCodeCredentials(api)
   return Promise.all((await openCodeNames(paths.accounts)).map(async (name) => {
-    const credential = await readJson(path.join(paths.accounts, `${name}.json`))
-    return { name, active: Boolean(active && sameAccount(credential, active)), provider: "opencode" }
+    const saved = await readJson(path.join(paths.accounts, `${name}.json`))
+    const credential = matchingOpenCodeCredential(saved, credentials)
+    return { name, active: Boolean(credential?.active), provider: "opencode" }
   }))
 }
 
-async function switchOpenCode(paths, name) {
-  const credential = validateAuth(await readJson(path.join(paths.accounts, `${name}.json`)), `OpenCode account '${name}'`)
-  const auth = await readJson(paths.auth, {})
-  await atomicJson(paths.auth, { ...auth, openai: credential })
+export async function switchOpenCode(paths, name, api = openCodeApi) {
+  accountDir(paths.accounts, name)
+  const file = path.join(paths.accounts, `${name}.json`)
+  const saved = await readJson(file)
+  let credential = matchingOpenCodeCredential(saved, await listOpenCodeCredentials(api))
+  if (!credential) {
+    if (saved.credentialID) throw new Error("This OpenCode credential was removed. Log in with O, then save a new profile with A.")
+    const response = await api("post", "/api/credential", { integrationID: "openai", label: name, value: legacyOpenCodeValue(saved), activate: false })
+    credential = response?.data
+    if (typeof credential?.id !== "string") throw new Error("OpenCode returned an invalid credential response")
+  }
+  await api("post", `/api/credential/${encodeURIComponent(credential.id)}/activate`)
+  // Keep the original legacy backup. The ID lets us use refreshed service
+  // credentials on subsequent switches instead of reimporting stale tokens.
+  if (saved.credentialID !== credential.id) await atomicJson(file, { ...saved, credentialID: credential.id })
 }
 
-async function saveOpenCodeCurrent(paths, name) {
+export async function saveOpenCodeCurrent(paths, name, api = openCodeApi) {
   accountDir(paths.accounts, name)
-  const auth = await readJson(paths.auth)
-  const credential = validateAuth(auth.openai, paths.auth)
-  await privateDir(paths.accounts)
   const file = path.join(paths.accounts, `${name}.json`)
   try { await fsp.lstat(file); throw new Error(`Account '${name}' already exists`) }
   catch (error) { if (error.code !== "ENOENT") throw error }
-  await atomicJson(file, credential)
+  const credential = (await listOpenCodeCredentials(api)).find((entry) => entry.active)
+  if (!credential) throw new Error("No active OpenAI login in OpenCode. Press O to log in first.")
+  await atomicJson(file, { credentialID: credential.id })
 }
 
 async function currentName(paths, auth) {
@@ -641,15 +1006,56 @@ async function currentName(paths, auth) {
   return null
 }
 
+async function switchCodex(paths, name) {
+  const active = await readJson(paths.auth, null)
+  const selectedFile = path.join(accountDir(paths.accounts, name), "auth.json")
+  let selected = validateAuth(await readJson(selectedFile), `account '${name}'`)
+  if (active) {
+    const previousName = await currentName(paths, active)
+    if (previousName) {
+      const previousFile = path.join(accountDir(paths.accounts, previousName), "auth.json")
+      const saved = validateAuth(await readJson(previousFile), previousFile)
+      const savedAt = Date.parse(saved.last_refresh) || 0
+      const activeAt = Date.parse(active.last_refresh) || 0
+      if (activeAt >= savedAt && fingerprint(active) !== fingerprint(saved)) {
+        await atomicJson(previousFile, active)
+        if (previousFile === selectedFile) selected = active
+      }
+    }
+  }
+  await atomicJson(paths.auth, selected)
+  await activate(paths, name)
+}
+
 export async function run(argv, io = console, env = process.env, home = os.homedir(), fetchImpl = globalThis.fetch) {
   const [command, name, ...flags] = argv
   const paths = resolvePaths(env, home)
   if (!command || ["help", "--help", "-h"].includes(command)) {
-    io.log("Usage: codex-account <ui|list|save|switch|delete|limits|paths> [name] [--force]")
+    io.log("Usage: codex-account <ui|list|save|switch|delete|limits|paths|resources|resume> [name] [--force]")
     return 0
   }
   if (command === "paths") {
     io.log(`Codex auth: ${paths.auth}`); io.log(`Saved accounts: ${paths.accounts}`); return 0
+  }
+  if (command === "resources") {
+    const skills = path.join(home, ".agents", "skills")
+    const homeSkills = path.join(paths.codexHome, "skills")
+    const agents = path.join(paths.codexHome, "AGENTS.md")
+    if (name === "init") {
+      await fsp.mkdir(skills, { recursive: true })
+      await fsp.mkdir(homeSkills, { recursive: true })
+      try { await fsp.writeFile(agents, "", { flag: "wx", mode: 0o600 }) }
+      catch (error) { if (error.code !== "EEXIST") throw error }
+    } else if (name) throw new Error("Usage: account-dashboard resources [init]")
+    io.log(`User skills: ${skills}`)
+    io.log(`Codex home skills: ${homeSkills}`)
+    io.log(`Global instructions: ${agents}`)
+    return 0
+  }
+  if (command === "resume") {
+    if (name) await resumeSession(paths.codexHome, name, env)
+    else await runTui(paths, fetchImpl)
+    return 0
   }
   await privateDir(paths.accounts)
   if (command === "ui") return runTui(paths, fetchImpl)
@@ -665,10 +1071,7 @@ export async function run(argv, io = console, env = process.env, home = os.homed
     io.log(`Saved Codex account '${name}' locally.`); return 0
   }
   if (command === "switch") {
-    validateAuth(await readJson(paths.auth), paths.auth)
-    const selected = validateAuth(await readJson(path.join(accountDir(paths.accounts, name), "auth.json")), `account '${name}'`)
-    await atomicJson(paths.auth, selected)
-    await activate(paths, name)
+    await switchCodex(paths, name)
     io.log(`Switched Codex login to '${name}'. Completely restart Codex before using it.`); return 0
   }
   if (command === "delete") {
@@ -685,9 +1088,10 @@ export async function run(argv, io = console, env = process.env, home = os.homed
   }
   if (command === "limits") {
     if (name && name !== "--all") {
-      const savedAuth = validateAuth(await readJson(path.join(accountDir(paths.accounts, name), "auth.json")), `account '${name}'`)
+      const authFile = path.join(accountDir(paths.accounts, name), "auth.json")
+      const savedAuth = validateAuth(await readJson(authFile), `account '${name}'`)
       io.log(`Account: ${name} (fresh reading)`)
-      try { for (const line of formatLimits(await fetchAccountLimits(savedAuth, fetchImpl))) io.log(line) }
+      try { for (const line of formatLimits(await fetchAccountLimits(savedAuth, fetchImpl, () => atomicJson(authFile, savedAuth)))) io.log(line) }
       catch (error) { io.log(`Limits unavailable: ${error.message}`) }
       return 0
     }
@@ -700,12 +1104,13 @@ export async function run(argv, io = console, env = process.env, home = os.homed
       const account = all[index]
       if (index) io.log("")
       io.log(`Account: ${account} (fresh reading)`)
-      const savedAuth = validateAuth(await readJson(path.join(accountDir(paths.accounts, account), "auth.json")), `account '${account}'`)
-      try { for (const line of formatLimits(await fetchAccountLimits(savedAuth, fetchImpl))) io.log(line) }
+      const authFile = path.join(accountDir(paths.accounts, account), "auth.json")
+      const savedAuth = validateAuth(await readJson(authFile), `account '${account}'`)
+      try { for (const line of formatLimits(await fetchAccountLimits(savedAuth, fetchImpl, () => atomicJson(authFile, savedAuth)))) io.log(line) }
       catch (error) { io.log(`Limits unavailable: ${error.message}`) }
     }
     io.log("")
-    io.log("Fresh read-only results from Codex's usage service; credentials were not logged or cached.")
+    io.log("Fresh results from Codex's usage service; credentials were not printed or logged.")
     return 0
   }
   throw new Error(`Unknown command '${command}'`)

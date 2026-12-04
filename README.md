@@ -1,4 +1,4 @@
-# Account Dashboard
+# Deck
 
 A small, local terminal dashboard for switching between your own Codex and OpenCode logins.
 
@@ -6,8 +6,8 @@ It does not implement OAuth, send telemetry, run in the background, rotate accou
 
 ## What you need
 
-- Node.js 18 or newer
-- Codex CLI, already installed
+- Node.js 18 or newer on Windows, macOS or Linux
+- Codex CLI on PATH. On Windows, use the native executable or the official npm package (`npm install -g @openai/codex`).
 - An OpenAI account you are permitted to use with Codex
 - Optional: OpenCode, if you want the second dashboard tab
 
@@ -22,26 +22,30 @@ npm install -g .
 Open the dashboard:
 
 ```powershell
-account-dashboard
+deck
 ```
 
-`codex-account` is an equivalent command name.
+`account-dashboard` and `codex-account` also open Deck.
 
 ## First-time Codex setup
 
-Codex needs to keep its credentials in a file so this tool can safely save and switch local copies.
+The dashboard uses a separate Codex home (`~/.codex-dashboard`) so signing in or switching accounts here does not change the standard Codex login used by other apps. Use `codex-isolated` for Codex CLI commands that should share this dashboard login.
 
-1. Open `%USERPROFILE%\.codex\config.toml`.
+**Sign in from the dashboard:** open `deck`, open the Usage tab, and press `O`. Enter a new account name, then complete Codex's official login flow. The dashboard saves and activates the login automatically. Each account gets its own Codex home at `~/.codex-dashboard/<name>`, with file-backed credentials enabled for the login command. Existing saved names are protected from overwriting.
+
+For manual setup:
+
+1. Open `~/.codex-dashboard/config.toml` (on Windows, `%USERPROFILE%\.codex-dashboard\config.toml`). Create the file if needed.
 2. Add this line anywhere outside a `[section]` block:
 
    ```toml
    cli_auth_credentials_store = "file"
    ```
 
-3. Log in normally:
+3. Log in to the isolated Codex home:
 
    ```powershell
-   codex login
+   codex-isolated login
    ```
 
 4. Save that login under a short name:
@@ -50,31 +54,42 @@ Codex needs to keep its credentials in a file so this tool can safely save and s
    codex-account save personal
    ```
 
-5. Log in to the next account, then save it too:
+5. Give each additional account its own Codex home instead of logging out of the previous one. Codex logout can revoke refresh tokens held by saved copies. Example for macOS/Linux:
 
-   ```powershell
-   codex login
-   codex-account save work
+   ```sh
+   profile=work
+   profile_home="$HOME/.codex-dashboard/$profile"
+   mkdir -p "$profile_home"
+   printf 'cli_auth_credentials_store = "file"\n' > "$profile_home/config.toml"
+   CODEX_HOME="$profile_home" codex-isolated login
+   CODEX_HOME="$profile_home" codex-account save "$profile"
    ```
+
+   In PowerShell, set `$env:CODEX_HOME` to `%USERPROFILE%\.codex-dashboard\work`, create that folder's `config.toml` with the same setting, then run `codex-isolated login` and `codex-account save work` before clearing `$env:CODEX_HOME`.
 
 Use names containing only letters, numbers, dots, dashes, and underscores.
 
 ## Everyday use
 
-Start the dashboard with `account-dashboard`.
+Start the dashboard with `deck`. It opens in Sessions, with a compact usage panel for the active saved Codex account. Open Usage to see every saved account’s limits together or switch logins. Use PgUp/PgDn to scroll the Usage list when it exceeds the terminal height.
 
 | Key | Action |
 | --- | --- |
 | Up/Down or J/K | Select an account |
-| Left/Right or Tab | Switch between Codex and OpenCode |
-| Enter | Make the selected account active |
-| R | Refresh Codex usage (Codex tab) |
-| O | Start OpenCode's normal login flow (OpenCode tab) |
+| 1 / 2 / 3 | Open Sessions, Usage or OpenCode |
+| Left/Right or Tab | Move between tabs |
+| ? | Show all keys for the current tab |
+| Enter | Switch accounts or resume the selected session |
+| S | Search by title, folder or ID in Sessions |
+| R | Refresh sessions and active usage in Sessions, or all accounts in Usage |
+| O | Log in and save a new Codex account (Usage tab), or start OpenCode's normal login flow (OpenCode tab) |
 | A | Save the currently active login under a new name |
-| D | Delete a saved profile after confirmation |
+| D | Delete the selected saved profile: Y confirms, N / Esc cancels |
 | Q | Quit |
 
-After switching a Codex account, completely quit and reopen Codex. After switching an OpenCode account, restart OpenCode. Both programs can retain the previous login in memory while they are running.
+Close running Codex sessions before switching accounts. Launch new sessions with `codex-isolated` or pick a session in the dashboard after switching. OpenCode V2 switches through its background service; no restart is needed. Switch between turns, not while a response is running.
+
+`codex-isolated` starts interactive Codex sessions with `--no-daemon` so they don't reuse the shared background server. If your Codex version doesn't support that flag, update Codex before launching an isolated session. Commands like `codex-isolated login` are unchanged.
 
 You can also use the Codex commands directly:
 
@@ -87,11 +102,26 @@ codex-account delete work --force
 codex-account paths
 ```
 
+## Shared sessions and resources
+
+All dashboard accounts run in one Codex home, normally `~/.codex-dashboard`.
+Use the **Sessions** tab or run:
+
+```powershell
+deck resume
+```
+
+The dashboard lists saved and archived conversations in that home across accounts and working directories. Press **S** to search. Press **Enter** to continue with the active account. Selecting an archived conversation restores it before opening it. Use the dashboard picker for cross-account history. Codex's in-session `/resume` picker applies its own account filter.
+
+Run `account-dashboard resources` to see the paths used for skills and global instructions. Run `account-dashboard resources init` to create setup directories and an empty `AGENTS.md` if needed. Existing content is preserved. Put personal skills in `~/.agents/skills` or put dashboard-specific skills in the displayed Codex home skills directory. Put the global instructions shared by dashboard accounts in the displayed `AGENTS.md`.
+
+On Windows, the same commands work in PowerShell and the default paths are under `%USERPROFILE%`. For a custom dashboard home, set `$env:CODEX_HOME` to its directory before running the dashboard and `codex-isolated`.
+
 ## Usage limits
 
-The Codex tab can show each saved account's remaining usage, meter, and reset time. Refreshing limits makes a read-only request to Codex's usage service for that specific saved account.
+The Codex tab can show each saved account's remaining usage, meter, and reset time. Refreshing limits makes a read-only request to Codex's usage service for that specific saved account. When an access token is expiring or rejected, the dashboard uses Codex's OAuth refresh token and saves any rotated tokens back to that profile.
 
-Results are fresh, shown only in the terminal, and never written to disk. If an account is signed out or expired, sign in again with `codex login`, then replace the saved profile:
+Usage results are shown only in the terminal and never written to disk. If a profile's refresh token itself is expired or revoked, sign in again using that profile's `CODEX_HOME`, then replace the saved profile. Avoid logging out of another profile to do this; use a separate home for each account as shown above:
 
 ```powershell
 codex-account save personal --force
@@ -101,9 +131,11 @@ The usage endpoint is internal and may change. The dashboard never guesses quota
 
 ## OpenCode tab
 
-The OpenCode tab is optional. It reads the active OpenCode credential file and any profiles saved in OpenCode's local account folder. It shows only saved/active state—never made-up quota data.
+The OpenCode tab requires OpenCode V2. It reads the active OpenAI credential from the OpenCode service using `opencode api` and lists profiles saved in OpenCode's local account folder. It shows only saved/active state—never made-up quota data.
 
-Use the dashboard's OpenCode tab to set up, save, switch, and delete those profiles. Press `O` to start OpenCode's own `auth login` flow; after it finishes, press `A` to save the new login under an account name. OpenCode must be restarted after a switch.
+Use the dashboard's OpenCode tab to set up, save, switch, and delete those profiles. Press `O` to start OpenCode's own `auth login` flow; after it finishes, press `A` to save the new login under an account name. New profiles store a credential ID, not a copy of the tokens. Enter activates that credential through the service without restarting OpenCode.
+
+Existing V1 profiles still work: switching reuses a matching V2 credential or imports the legacy credentials once. The original profile data is preserved and linked to its V2 credential so future switches use the service's refreshed tokens. Deleting a dashboard profile only removes the local profile; it does not log out or delete the service credential. If a service credential has been removed, log in again and save a new profile. API failures are reported rather than falling back to editing `auth.json`.
 
 ## Where credentials are stored
 
@@ -111,24 +143,25 @@ On Windows, `~` means `%USERPROFILE%`.
 
 | Purpose | Default location |
 | --- | --- |
-| Active Codex login | `~/.codex/auth.json` |
+| Active dashboard Codex login | `~/.codex-dashboard/auth.json` |
+| Additional isolated Codex homes | `~/.codex-dashboard/<name>/auth.json` |
 | Saved Codex profiles | `~/.codex-account/accounts/<name>/auth.json` |
-| Active OpenCode login | `~/.local/share/opencode/auth.json` |
+| Active OpenCode login | OpenCode V2 service credential store (via `opencode api`) |
 | Saved OpenCode profiles | `~/.local/share/opencode/accounts/<name>.json` |
 
-The exact paths can differ if you use environment variables such as `CODEX_HOME`, `CODEX_ACCOUNT_HOME`, `XDG_DATA_HOME`, `OPENCODE_AUTH_FILE`, or `OPENCODE_ACCOUNT_HOME`. Run this to check Codex paths:
+The exact paths can differ if you use environment variables such as `CODEX_HOME`, `CODEX_ACCOUNT_HOME`, `XDG_DATA_HOME`, or `OPENCODE_ACCOUNT_HOME`. `OPENCODE_AUTH_FILE` is no longer used: OpenCode V2 credentials come from the service. Run this to check Codex paths:
 
 ```powershell
 codex-account paths
 ```
 
-These files contain plaintext credentials, just like Codex's file-backed login. Do not commit, share, upload, or sync them. Keep them outside this repository.
+The standard Codex home (`~/.codex`) is left alone. Dashboard credentials are stored separately in the locations above. These files contain plaintext credentials, just like Codex's file-backed login. Do not commit, share, upload, or sync them. Keep them outside this repository.
 
 ## Safety notes
 
 - Codex and OpenCode authentication remain separate.
-- The tool does not create or handle OAuth flows; `codex login` does that.
-- No credentials are logged or cached during a limits refresh.
+- Dashboard login launches the official CLI's login flow. Limits refreshes can renew saved OAuth tokens and persist rotated credentials to the saved profile.
+- Credentials are never printed or logged during a limits refresh.
 - Existing profiles require `--force` to overwrite; deletion requires `--force` in the command-line interface.
 - Account names are restricted to prevent path traversal.
 

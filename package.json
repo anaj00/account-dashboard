@@ -5,6 +5,7 @@
   "description": "Local Codex and OpenCode account dashboard with Codex quota display",
   "type": "module",
   "bin": {
+    "deck": "./bin/codex-account.js",
     "codex-account": "./bin/codex-account.js",
     "account-dashboard": "./bin/codex-account.js",
     "account-dashboard-isolated": "./bin/account-dashboard-isolated.js",
