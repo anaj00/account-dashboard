@@ -52,7 +52,12 @@ if (interactive && !noDaemon) {
 }
 await fsp.mkdir(env.CODEX_HOME, { recursive: true, mode: 0o700 })
 await fsp.chmod(env.CODEX_HOME, 0o700).catch(() => {})
-const child = spawn(command, [...prefix, ...(interactive && !noDaemon ? ["--no-daemon"] : []), ...args], { stdio: "inherit", env })
+const launchArgs = [...prefix, ...(interactive && !noDaemon ? ["--no-daemon"] : []), ...args]
+// Heeler identifies agents by the foreground process. Replace this wrapper and let env resolve Codex on PATH.
+if (interactive && process.platform !== "win32" && typeof process.execve === "function") {
+  process.execve("/usr/bin/env", ["env", command, ...launchArgs], env)
+}
+const child = spawn(command, launchArgs, { stdio: "inherit", env })
 child.once("error", (error) => {
   console.error(error.code === "ENOENT" ? "Error: Codex is not installed or is not on PATH" : `Error: ${error.message}`)
   process.exitCode = 1

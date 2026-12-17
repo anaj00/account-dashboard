@@ -89,8 +89,16 @@ export function resumeSession(codexHome, id, env = process.env, cwd) {
   const directory = cwd && path.isAbsolute(cwd) && statSync(cwd, { throwIfNoEntry: false })?.isDirectory()
     ? ["--cd", cwd]
     : []
+  const resumeArgs = [...args, "--no-daemon", "resume", ...directory, "--", id]
+  // Give Codex its own foreground process group for Heeler. Bash returns the
+  // terminal to Deck on exit. Pass all user values as positional arguments.
+  const useJobControl = process.platform === "darwin" && env.HC_TERMINAL_ID && process.stdin.isTTY
+  const program = useJobControl ? "/bin/bash" : command
+  const launchArgs = useJobControl
+    ? ["--noprofile", "--norc", "-ic", '"$@"; exit $?', "deck", command, ...resumeArgs]
+    : resumeArgs
   return new Promise((resolve, reject) => {
-    const child = spawn(command, [...args, "--no-daemon", "resume", ...directory, "--", id], {
+    const child = spawn(program, launchArgs, {
       env: { ...env, CODEX_HOME: codexHome }, stdio: "inherit",
     })
     child.once("error", reject)

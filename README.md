@@ -117,6 +117,21 @@ Run `account-dashboard resources` to see the paths used for skills and global in
 
 On Windows, the same commands work in PowerShell and the default paths are under `%USERPROFILE%`. For a custom dashboard home, set `$env:CODEX_HOME` to its directory before running the dashboard and `codex-isolated`.
 
+## Heeler on macOS
+
+For Heeler Chat in Herdr, use the default isolated home (`~/.codex-dashboard`), Node with `process.execve`, `hc` at `~/.local/bin/hc`, and `jq` at `/usr/bin/jq`. Deck and `codex-isolated` keep interactive Codex in the foreground with `--no-daemon`.
+
+To link conversations automatically, review the files under [integrations/heeler](integrations/heeler) and run these commands from the repository root.
+
+```sh
+mkdir -p "$HOME/.codex-dashboard"
+cp -n integrations/heeler/heeler-chat.sh integrations/heeler/hooks.json "$HOME/.codex-dashboard/"
+```
+
+The copy skips existing files. If you already have a hooks file, merge the example's `SessionStart` entry into it once. Start `codex-isolated`, review and trust the hook in `/hooks`, then restart or resume through Deck.
+
+The hook checks that the foreground Codex process holds the session lock before setting the terminal's `heeler.chat` label. It does nothing outside Herdr. To disable it, remove just that entry from the isolated profile's hooks file.
+
 ## Usage limits
 
 The Codex tab can show each saved account's remaining usage, meter, and reset time. Refreshing limits makes a read-only request to Codex's usage service for that specific saved account. When an access token is expiring or rejected, the dashboard uses Codex's OAuth refresh token and saves any rotated tokens back to that profile.

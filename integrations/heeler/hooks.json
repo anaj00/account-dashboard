@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|fork",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash \"$HOME/.codex-dashboard/heeler-chat.sh\"",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -12,7 +12,7 @@ test("isolated launcher bypasses the shared daemon without changing login comman
   await writeFile(path.join(dir, "codex"), `#!/usr/bin/env node
 const args = process.argv.slice(2)
 if (args[0] === "--help") console.log(process.env.OLD_CODEX ? "Usage" : "  --no-daemon")
-else console.log(JSON.stringify([process.env.CODEX_HOME, ...args]))
+else console.log(JSON.stringify([process.pid, process.env.CODEX_HOME, ...args]))
 `, { mode: 0o700 })
   const launcher = fileURLToPath(new URL("../bin/codex-isolated.js", import.meta.url))
   const home = path.join(dir, "home")
@@ -28,7 +28,11 @@ else console.log(JSON.stringify([process.env.CODEX_HOME, ...args]))
   ]) {
     const result = run(args)
     assert.equal(result.status, 0, result.stderr)
-    assert.deepEqual(JSON.parse(result.stdout), [home, ...expected])
+    const [pid, ...launch] = JSON.parse(result.stdout)
+    assert.deepEqual(launch, [home, ...expected])
+    if (expected.includes("--no-daemon") && typeof process.execve === "function") {
+      assert.equal(pid, result.pid, "Codex should replace the foreground launcher")
+    }
   }
   const unsupported = run([], "1")
   assert.equal(unsupported.status, 1)
