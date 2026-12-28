@@ -210,7 +210,7 @@ export async function fetchAccountLimits(auth, fetchImpl = globalThis.fetch, per
     }
   }
   if (!response.ok) {
-    if (response.status === 401 || response.status === 403) throw new Error(`Codex login expired or unauthorized (${response.status}); sign in to this profile's dedicated CODEX_HOME with 'codex-isolated login' (do not log out of other profiles), then save it again with 'codex-account save <name> --force'`)
+    if (response.status === 401 || response.status === 403) throw new Error(`Codex login expired or unauthorized (${response.status}); press L in Usage or sign in to this profile's dedicated CODEX_HOME with 'codex-isolated login' (do not log out of other profiles), then save it again with 'codex-account save <name> --force'`)
     throw new Error(`Codex usage service returned HTTP ${response.status}`)
   }
   const data = await response.json()
@@ -518,6 +518,7 @@ function accountDashboard(rows, selected, message, terminalWidth, provider, heig
   const status = active ? `Signed in as ${active.name}` : "No saved login active"
   const header = dashboardHeader(provider, width, status)
   const actions = [["↑↓", "select"], ["Enter", "switch"], ["?", "keys"], ["Q", "quit"]]
+  if (provider === "codex" && rows.length) actions.splice(2, 0, ["L", "re-login"])
   if (showHelp) {
     actions.push(["Tab", "next tab"], ["O", "sign in"], ["A", "save login"])
     if (provider === "codex") actions.push(["R", "refresh"])
@@ -655,13 +656,7 @@ async function promptLine(question, stdin, stdout) {
   return answer.trim()
 }
 
-export async function loginCodexAccount(paths, name, spawnImpl = spawn) {
-  const dir = accountDir(paths.accounts, name)
-  const file = path.join(dir, "auth.json")
-  try { await fsp.lstat(file); throw new Error(`Account '${name}' already exists`) }
-  catch (error) { if (error.code !== "ENOENT") throw error }
-  const codexHome = path.join(paths.codexHome, name)
-  await privateDir(codexHome)
+async function signInCodex(codexHome, name, spawnImpl) {
   const { command, args } = cliCommand("codex")
   await new Promise((resolve, reject) => {
     const child = spawnImpl(command, [...args, "-c", 'cli_auth_credentials_store="file"', "login"], {
@@ -670,7 +665,46 @@ export async function loginCodexAccount(paths, name, spawnImpl = spawn) {
     child.once("error", (error) => reject(error.code === "ENOENT" ? new Error("Codex is not installed or is not on PATH") : error))
     child.once("exit", (code, signal) => code === 0 ? resolve() : reject(new Error(`Codex login ${signal ? `interrupted (${signal})` : `exited with code ${code}`}`)))
   })
-  const auth = validateAuth(await readJson(path.join(codexHome, "auth.json")), `Codex login '${name}'`)
+  return validateAuth(await readJson(path.join(codexHome, "auth.json")), `Codex login '${name}'`)
+}
+
+export async function reloginCodexAccount(paths, name, spawnImpl = spawn) {
+  const file = path.join(accountDir(paths.accounts, name), "auth.json")
+  const saved = validateAuth(await readJson(file), file)
+  // Never let a cancelled login reuse an old auth.json.
+  await privateDir(paths.codexHome)
+  const staging = await fsp.mkdtemp(path.join(paths.codexHome, ".relogin-"))
+  let fresh
+  try {
+    fresh = await signInCodex(staging, name, spawnImpl)
+  } finally {
+    await fsp.rm(staging, { recursive: true, force: true })
+  }
+  if (typeof fresh.tokens?.access_token !== "string" || !fresh.tokens.access_token.trim() ||
+      !stableIdentity(saved) || !sameAccount(saved, fresh)) {
+    throw new Error("Could not verify the same Codex account. Saved login unchanged.")
+  }
+  if (fingerprint(await readJson(file)) !== fingerprint(saved)) {
+    throw new Error("Profile changed during login. Refresh and retry.")
+  }
+  const active = await readJson(paths.auth, null)
+  const isActive = active && sameAccount(saved, active)
+  await atomicJson(file, fresh)
+  if (isActive) {
+    try { await atomicJson(paths.auth, fresh) }
+    catch (error) { await atomicJson(file, saved); throw error }
+  }
+  return Boolean(isActive)
+}
+
+export async function loginCodexAccount(paths, name, spawnImpl = spawn) {
+  const dir = accountDir(paths.accounts, name)
+  const file = path.join(dir, "auth.json")
+  try { await fsp.lstat(file); throw new Error(`Account '${name}' already exists`) }
+  catch (error) { if (error.code !== "ENOENT") throw error }
+  const codexHome = path.join(paths.codexHome, name)
+  await privateDir(codexHome)
+  const auth = await signInCodex(codexHome, name, spawnImpl)
   await atomicJson(file, auth)
   await switchCodex(paths, name)
 }
@@ -680,7 +714,7 @@ async function withLoginTerminal(stdin, stdout, login) {
   stdin.pause()
   stdout.write("\x1b[?25h\x1b[?1049l")
   try {
-    await login()
+    return await login()
   } finally {
     stdout.write("\x1b[?1049h\x1b[?25l")
     stdin.setRawMode(true)
@@ -856,6 +890,13 @@ export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = proces
               await withLoginTerminal(stdin, stdout, () => resumeSavedSession(paths.codexHome, session))
               await load()
             }
+            busy = false
+          } else if (provider === "codex" && key.name === "l" && !key.ctrl && rows[selected]) {
+            busy = true
+            const name = rows[selected].name
+            const active = await withLoginTerminal(stdin, stdout, () => reloginCodexAccount(paths, name))
+            message = "Refreshed '" + name + "'." + (active ? " Restart codex-isolated." : " Active account unchanged.")
+            await load()
             busy = false
           } else if (key.name === "o") {
             busy = true

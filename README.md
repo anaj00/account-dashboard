@@ -82,6 +82,7 @@ Start the dashboard with `deck`. It opens in Sessions, with a compact usage pane
 | Enter | Switch accounts or resume the selected session |
 | S | Search by title, folder or ID in Sessions |
 | R | Refresh sessions and active usage in Sessions, or all accounts in Usage |
+| L | Re-login to the selected Codex profile in Usage with the same account. This keeps your current account selected. Restart Codex sessions if you refreshed the active login. |
 | O | Log in and save a new Codex account (Usage tab), or start OpenCode's normal login flow (OpenCode tab) |
 | A | Save the currently active login under a new name |
 | D | Delete the selected saved profile: Y confirms, N / Esc cancels |

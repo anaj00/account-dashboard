@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises"
 import test from "node:test"
 import { fileURLToPath } from "node:url"
 import { cliCommand } from "../src/commands.js"
-import { buildDashboard, buildSessionDashboard, fetchAccountLimits, formatLimits, latestLocalLimits, loginCodexAccount, resolvePaths, run, runTui } from "../src/cli.js"
+import { buildDashboard, buildSessionDashboard, fetchAccountLimits, formatLimits, latestLocalLimits, loginCodexAccount, reloginCodexAccount, resolvePaths, run, runTui } from "../src/cli.js"
 
 async function fixture() {
   const home = await fsp.mkdtemp(path.join(os.tmpdir(), "codex-account-test-"))
@@ -496,4 +496,46 @@ test("shared resource initialization preserves existing instructions", async (t)
   assert.equal(await fsp.readFile(instructions, "utf8"), "Existing instructions")
   assert((await fsp.stat(path.join(f.home, ".agents", "skills"))).isDirectory())
   assert((await fsp.stat(path.join(f.env.CODEX_HOME, "skills"))).isDirectory())
+})
+
+test("Usage re-login replaces only matching credentials and cleans up after cancellation", async (t) => {
+  const f = await fixture()
+  t.after(() => fsp.rm(f.home, { recursive: true, force: true }))
+  const paths = resolvePaths(f.env)
+  const dir = path.join(paths.accounts, "work")
+  await fsp.mkdir(dir, { recursive: true })
+  const file = path.join(dir, "auth.json")
+  const auth = (account_id, access_token) => ({ tokens: { account_id, access_token } })
+  const old = auth("work", "expired")
+  const other = auth("personal", "other")
+  const fresh = auth("work", "fresh")
+  const read = async file => JSON.parse(await fsp.readFile(file, "utf8"))
+  const login = (value, code = 0) => reloginCodexAccount(paths, "work", (_, args, options) => {
+    const child = new EventEmitter()
+    const home = options.env.CODEX_HOME
+    assert.notEqual(home, paths.codexHome)
+    setImmediate(async () => {
+      try {
+        await fsp.writeFile(path.join(home, "auth.json"), JSON.stringify(value))
+        child.emit("exit", code)
+      } catch (error) { child.emit("error", error) }
+    })
+    return child
+  })
+  await fsp.writeFile(file, JSON.stringify(old))
+  await fsp.writeFile(paths.auth, JSON.stringify(other))
+  await assert.rejects(login(other), /same Codex account/)
+  await assert.rejects(login(fresh, 1), /exited/)
+  await assert.rejects(login(auth("work", "")), /same Codex account/)
+  assert.deepEqual(await read(file), old)
+  assert.equal(await login(fresh), false)
+  assert.deepEqual(await read(file), fresh)
+  assert.deepEqual(await read(paths.auth), other)
+  await fsp.writeFile(paths.auth, JSON.stringify(fresh))
+  const renewed = auth("work", "renewed")
+  assert.equal(await login(renewed), true)
+  assert.deepEqual(await read(paths.auth), renewed)
+  assert.deepEqual(await read(file), renewed)
+  assert.equal((await fsp.readdir(paths.codexHome)).some(n => n.startsWith(".relogin-")), false)
+  assert.match(buildDashboard([{ name: "work", active: true }], 0), /re-login/)
 })
