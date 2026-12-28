@@ -4,6 +4,7 @@ import fsp from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import process from "node:process"
+import { rememberChat } from "../src/bring-back.js"
 import { cliCommand } from "../src/commands.js"
 
 const env = {
@@ -58,6 +59,7 @@ if (interactive && process.platform !== "win32" && typeof process.execve === "fu
   process.execve("/usr/bin/env", ["env", command, ...launchArgs], env)
 }
 const child = spawn(command, launchArgs, { stdio: "inherit", env })
+if (interactive) rememberChat(child, env.CODEX_HOME, env)
 child.once("error", (error) => {
   console.error(error.code === "ENOENT" ? "Error: Codex is not installed or is not on PATH" : `Error: ${error.message}`)
   process.exitCode = 1

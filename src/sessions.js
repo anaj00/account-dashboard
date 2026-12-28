@@ -2,6 +2,7 @@ import { spawn } from "node:child_process"
 import { statSync } from "node:fs"
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { rememberChat } from "./bring-back.js"
 import { cliCommand } from "./commands.js"
 
 async function withAppServer(codexHome, env, use) {
@@ -101,6 +102,7 @@ export function resumeSession(codexHome, id, env = process.env, cwd) {
     const child = spawn(program, launchArgs, {
       env: { ...env, CODEX_HOME: codexHome }, stdio: "inherit",
     })
+    rememberChat(child, codexHome, env)
     child.once("error", reject)
     child.once("close", (code, signal) => {
       if (code === 0) resolve()
