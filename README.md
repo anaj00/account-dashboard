@@ -92,16 +92,27 @@ For a regular switch with Enter, close running Codex sessions before switching a
 
 ### Switch & Resume in Herdr (experimental)
 
-Use the default `~/.codex-dashboard` on Windows or macOS. Start agents with the updated `codex-isolated` or Deck session picker. Windows needs Node with `node:sqlite`. Mac needs the Heeler Chat hook described below. Run Deck in a separate tab.
+Moves your open Codex chats to another saved login. Works with the default `~/.codex-dashboard` on Windows and macOS. Start chats with `codex-isolated` or Deck's session picker, and run the switch from a separate Deck tab. Windows needs Node with `node:sqlite`.
 
-1. Save drafts and close other clients using this home, including clients outside Herdr. Deck can only check local managed launchers and recognizable Codex terminals in the local Herdr core.
-2. Open Usage and highlight an authorized saved Codex login with quota. Press **B**. Working, blocked, unidentified or unverified agents prevent the batch. After they finish, try B again.
-3. Use the arrows and Space to select tabs to reopen. A toggles all. Enter reviews, Esc backs out and Y confirms. **All listed agents exit**, including unchecked ones. Leave the terminals alone while switching.
-4. Deck rechecks quota and tabs, requests `/exit` through Herdr with an idle condition, waits for exit, rechecks quota and changes the shared login once. The selected launchers resume their exact thread IDs with the recorded folder. No task prompt is replayed. Per-launch overrides are not replayed either.
+1. Save drafts. Open **Usage**, highlight a saved login with quota and press **B**.
+2. Deck lists every tab sharing the login. All chats start checked. Space unchecks one, A toggles all. **Unchecked chats are closed too**, because they share the login, but they are not reopened.
+3. Press **Enter** to check again and review, then **Y** to confirm. Nothing is closed before Y.
+4. Leave the tabs alone. Deck closes the chats, changes the login once, and reopens each checked chat in the same tab and folder. No prompt is replayed, and neither are options from the original launch.
 
-Older launchers and already closed terminals cannot participate. The regular Enter switch remains a separate manual action. Usage numbers can change, and cross-account access to a thread depends on Codex and the workspace. Herdr status and exit requests are separate operations, so avoid other switches, queued input and new work during the batch.
+Highlight a tab to see its folder, or why it is not ready.
 
-If a switch stops partway through, some agents may already have exited. Check Usage and the original terminals before doing anything else. Deck does not retry or roll back automatically. `~/.codex-dashboard/deck-tabs/last.json` holds the last plan's terminal addresses, thread IDs, folders and selections. Resume only missing threads in their original shell with `codex-isolated resume --cd "<folder>" -- <thread-id>`. A timeout means unverified. After a crash, only clear a leftover `deck-tabs/switch` file after confirming its owner and the batch are no longer running.
+| Tab shows | What to do |
+| --- | --- |
+| ready | Nothing |
+| click after Y | It finished a reply, or ended with an error, and has not returned to idle. After Y, open that tab. Deck closes it if it turns idle. If it stays open, type `/exit` there. You have 60 seconds. |
+| not ready: working | Wait for it to finish, then press Enter |
+| not ready: waiting for your answer | Answer the question or approval in that tab |
+| not ready: opened outside this Deck | Type `/exit`, quit Deck in that tab if it is open, then reopen the chat |
+| not ready: uses this login | Close that Codex. It has a chat open outside these tabs |
+
+A tab counts as finished only when Herdr and Codex's own session record agree. Deck cannot see a client outside Herdr that has no chat open, so close those yourself. Whether the new account may continue a chat depends on Codex and the workspace.
+
+**If something goes wrong:** Deck stops before changing the login when a tab starts working, does not exit, or quota runs out. It then reopens the chats it closed. Launchers do the same if Deck itself crashes. If Deck names a tab as not confirmed, look at that tab first. If its chat is missing, find it in `~/.codex-dashboard/deck-tabs/last.json` and run `codex-isolated resume --cd "<folder>" -- <thread-id>` there. Tabs started with an older Deck version may need this if they were unchecked.
 
 `codex-isolated` starts interactive Codex sessions with `--no-daemon` so they don't reuse the shared background server. If your Codex version doesn't support that flag, update Codex before launching an isolated session. Commands like `codex-isolated login` are unchanged.
 

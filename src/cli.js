@@ -1,4 +1,4 @@
-import { inspectTabs, switchTabs } from "./batch.js"
+import { blockers, inspectTabs, switchTabs, tabName } from "./batch.js"
 import crypto from "node:crypto"
 import { spawn } from "node:child_process"
 import fs from "node:fs"
@@ -363,24 +363,34 @@ export function formatLimits(snapshot) {
 }
 
 function ansi(code, text) { return `\x1b[${code}m${text}\x1b[0m` }
-export function availableQuota(snapshot) {
+export function quotaBlockReason(snapshot) {
   const limits = snapshot?.limits?.rate_limit ?? snapshot?.limits
-  if (!limits || limits.allowed === false || limits.limit_reached ||
-      !(limits.primary_window || limits.primary)) return false
-  return quotaWindows(snapshot).every(([, window]) => {
+  const primary = limits?.primary_window ?? limits?.primary
+  if (!primary) return "usage unavailable"
+  // Additional model-specific windows are informational for a profile switch.
+  for (const [label, window] of accountWindows(limits)) {
     const used = usagePercent(window)
-    return used !== null && used < 100
-  })
+    if (used === null) return label + " usage unknown"
+    if (used >= 100) return label + " quota exhausted"
+  }
+  if (limits.limit_reached) return "Codex reports the account limit reached"
+  if (limits.allowed === false) return "Codex reports usage is not allowed"
+  return null
 }
 
-function quotaWindows(snapshot) {
-  if (!snapshot) return []
-  const source = snapshot.limits?.rate_limit ?? snapshot.limits
+function accountWindows(source) {
   const result = []
   const primary = source.primary_window ?? source.primary
   const secondary = source.secondary_window ?? source.secondary
   if (primary) result.push([windowLabel("Primary", primary), primary])
   if (secondary) result.push([windowLabel("Secondary", secondary), secondary])
+  return result
+}
+
+function quotaWindows(snapshot) {
+  if (!snapshot) return []
+  const source = snapshot.limits?.rate_limit ?? snapshot.limits
+  const result = accountWindows(source)
   const additional = snapshot.limits?.additional_rate_limits ?? source.additional_rate_limits
   if (Array.isArray(additional)) {
     for (const item of additional) {
@@ -401,6 +411,18 @@ function clip(text, width) {
   const characters = Array.from(String(text).replace(/[\p{Cc}\p{Cf}]/gu, " "))
   if (characters.length <= width) return characters.join("")
   return width > 0 ? `${characters.slice(0, width - 1).join("")}…` : ""
+}
+
+// Messages can name tabs that need attention, so wrap them before cutting anything.
+function wrap(text, width, limit) {
+  const lines = [""]
+  for (const word of String(text).split(" ")) {
+    const line = lines.at(-1)
+    if (!line) lines[lines.length - 1] = word
+    else if (Array.from(line + word).length + 1 <= width || lines.length === limit) lines[lines.length - 1] += " " + word
+    else lines.push(word)
+  }
+  return lines.map((line) => clip(line, width))
 }
 
 // Use the terminal palette for state colors and the Herdr pink for focus.
@@ -436,7 +458,7 @@ function dashboardFooter(width, actions, message) {
   const lines = [ansi("2", "─".repeat(width))]
   if (message) {
     const tone = message.startsWith("Error:") ? failure : message.startsWith("Delete saved") ? warning : info
-    lines.push(`  ${ansi(`1;${tone}`, clip(message, available))}`)
+    for (const part of wrap(message, available, 3)) lines.push(`  ${ansi(`1;${tone}`, part)}`)
   }
   let line = []
   let length = 0
@@ -654,6 +676,41 @@ export function buildSessionDashboard(rows, selected, message, search, terminalW
   return [...header, ...content, ...footer].join("\n")
 }
 
+export function buildSwitchDashboard({ tabs: rows, index, name, review, running }, message, terminalWidth, height) {
+  const width = viewWidth(terminalWidth)
+  const header = dashboardHeader("codex", width, `Switch to ${name}`)
+  const chosen = rows.filter((row) => row.selected).length
+  const actions = running ? [] : review
+    ? [["Y", `switch and reopen ${chosen}`], ["Esc", "back"]]
+    : [["↑↓", "select"], ["Space", "check"], ["A", "all"], ["R", "refresh"], ["Enter", "review"], ["Esc", "cancel"]]
+  const footer = dashboardFooter(width, actions, message)
+  const waiting = rows.filter((row) => row.problem).length
+  const closing = rows.length - chosen
+  const [tone, summary] = running ? [info, "Switching. Leave these tabs alone."]
+    : waiting ? [warning, `${waiting} of ${rows.length} tabs not ready. Nothing has been closed.`]
+      : rows.some((row) => row.manual) ? [warning, "After Y, click into the tabs marked “click after Y”."]
+        : [info, `Reopens ${chosen} ${chosen === 1 ? "chat" : "chats"} on ${name}.${closing ? ` ${closing} will close and stay closed.` : " Save drafts first."}`]
+  const current = rows[index]
+  const detail = current?.problem ? [ansi(`1;${warning}`, "Why"), current.problem, 4]
+    : current?.cwd ? [ansi(`1;${info}`, "Folder"), current.cwd, 7] : null
+  const space = height - header.length - footer.length
+  const roomy = space >= rows.length + 4
+  const showDetail = detail && space >= 4
+  const body = [`  ${ansi(`1;${tone}`, clip(summary, width - 2))}`]
+  if (roomy) body.push("")
+  body.push(...drawList(rows, index, space - body.length - (showDetail ? 1 : 0) - (roomy ? 1 : 0), (row, highlighted) => {
+    const box = row.id ? row.selected ? "[x] " : "[ ] " : "    "
+    const folder = row.cwd ? path.basename(row.cwd) || row.cwd : ""
+    const [state, stateTone] = row.problem ? ["not ready", warning] : row.manual ? ["click after Y", warning] : ["ready", success]
+    // Emoji take two columns, so leave room for them in the highlighted row.
+    const wide = (row.name?.match(/\p{Emoji_Presentation}/gu) ?? []).length
+    return listRow(`${box}${row.name || row.tab + (folder ? `  ${folder}` : "")}`, state, highlighted, width - wide, "", stateTone)
+  }))
+  if (roomy && showDetail) body.push("")
+  if (showDetail) body.push(`  ${detail[0]} ${clip(detail[1], width - 2 - detail[2])}`)
+  return [...header, ...body, ...footer].join("\n")
+}
+
 async function promptLine(question, stdin, stdout) {
   if (stdin.isTTY) stdin.setRawMode(false)
   stdout.write(`\x1b[?25h\n${question}`)
@@ -760,40 +817,38 @@ export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = proces
   let showHelp = false
   let usageScroll = null
   let batch
-  const batchView = () => {
-    const { tabs, index, name, review } = batch
-    const width = Math.max(10, (stdout.columns || 80) - 1)
-    const count = Math.max(1, (stdout.rows || 24) - 7)
-    const offset = Math.max(0, Math.min(index - Math.floor(count / 2), tabs.length - count))
-    const lines = [
-      "Switch & Resume  >  " + name + "    " + (index + 1) + "/" + tabs.length,
-      "Exit all " + tabs.length + " agents. Reopen checked tabs only.",
-      "Save drafts first. Close other clients sharing this login.",
-      "",
-      ...tabs.slice(offset, offset + count).map((r, i) =>
-        (i + offset === index ? "> " : "  ") + (r.selected ? "[x] " : "[ ] ") +
-        r.tab + "  " + r.id.slice(-8) + "  " + r.cwd),
-      "",
-      message || (review ? "Y confirm switch and resume " + tabs.filter(r => r.selected).length + "   Esc back" :
-        "Up/Down move   Space toggle   A all   Enter review   Esc cancel"),
-    ]
-    return lines.map(line => clip(line.replace(/[\p{Cc}\p{Cf}]/gu, " "), width)).join("\n")
-  }
+  const batchView = () => buildSwitchDashboard(batch, message, stdout.columns || 80, stdout.rows || 24)
+  // Checked by default: leaving a chat closed should be a choice.
+  const batchTabs = async (previous = []) => (await discover(paths.codexHome)).map(row => ({ ...row,
+    selected: Boolean(row.id) && (previous.find(r => r.tab === row.tab && r.id === row.id)?.selected ?? row.selected ?? true) }))
   const batchKey = async key => {
     if (!batch) {
       const target = rows[selected]
-      if (!target || target.active || !availableQuota(target.snapshot))
-        throw new Error("Select another saved login with available quota")
-      const tabs = await discover(paths.codexHome)
-      if (!tabs.length) throw new Error("No managed tabs. Start codex-isolated in Herdr.")
+      if (!target) throw new Error("Select a saved login")
+      if (target.active) throw new Error(target.name + " is already active")
       const file = path.join(accountDir(paths.accounts, target.name), "auth.json")
-      const identity = await readJson(file)
+      const identity = validateAuth(await readJson(file), file)
+      const refreshTarget = async saved => {
+        try {
+          target.snapshot = await fetchUsage(file, saved)
+          delete target.error
+        } catch (error) {
+          delete target.snapshot
+          target.error = error.message
+          throw new Error(target.name + " - " + error.message)
+        }
+        const reason = quotaBlockReason(target.snapshot)
+        if (reason) throw new Error(target.name + " - " + reason)
+      }
+      if (quotaBlockReason(target.snapshot)) await refreshTarget(identity)
+      const tabs = await batchTabs()
+      if (!tabs.length) throw new Error("No managed tabs. Start codex-isolated in Herdr.")
       const source = await readJson(paths.auth)
       const verify = async () => {
         const saved = validateAuth(await readJson(file), file)
         if (!sameAccount(identity, saved) || sameAccount(source, saved) ||
             !sameAccount(source, await readJson(paths.auth))) throw new Error("Login changed")
-        if (!availableQuota(await fetchUsage(file, saved))) throw new Error("Quota unavailable")
+        await refreshTarget(saved)
       }
       batch = { name: target.name, tabs, index: 0, verify, review: false }
       message = ""
@@ -806,22 +861,34 @@ export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = proces
       else batch = null
     } else if (review && key !== "up" && key !== "down") {
       if (key !== "y") return
-      message = "Checking tabs and switching... Leave these tabs alone."
+      batch.running = true
+      message = "Checking tabs…"
       draw()
       try {
-        message = await switchTabs(paths.codexHome, tabs, verify, () => switchCodex(paths, name))
+        message = await switchTabs(paths.codexHome, tabs, verify, () => switchCodex(paths, name), {
+          progress(text) { message = text; draw() },
+        })
       } finally {
         batch = null
         await load()
       }
     } else if (key === "up") batch.index = Math.max(0, index - 1)
     else if (key === "down") batch.index = Math.min(tabs.length - 1, index + 1)
-    else if (key === "space") tabs[index].selected = !tabs[index].selected
+    else if (key === "space") tabs[index].selected = Boolean(tabs[index].id) && !tabs[index].selected
     else if (key === "a") {
-      const all = tabs.every(r => r.selected)
-      for (const row of tabs) row.selected = !all
-    } else if (key === "return") {
-      if (tabs.some(r => r.selected)) batch.review = true
+      const all = tabs.filter(r => r.id).every(r => r.selected)
+      for (const row of tabs) row.selected = Boolean(row.id) && !all
+    } else if (key === "return" || key === "r") {
+      const fresh = await batchTabs(tabs)
+      if (!fresh.length) {
+        batch = null
+        throw new Error("No managed tabs left")
+      }
+      batch.tabs = fresh
+      batch.index = Math.min(index, fresh.length - 1)
+      if (key === "r") return
+      if (blockers(fresh)) message = "Not ready: " + fresh.filter(r => r.problem).map(tabName).join(", ") + ". Fix, then press Enter."
+      else if (fresh.some(r => r.selected)) batch.review = true
       else message = "Choose at least one tab"
     }
   }
@@ -948,10 +1015,12 @@ export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = proces
             await load()
             busy = false
           } else if (["up", "k", "down", "j"].includes(key.name)) {
+            message = ""
             const direction = ["up", "k"].includes(key.name) ? -1 : 1
             selected = Math.max(0, Math.min(rows.length - 1, selected + direction))
             usageScroll = null
           } else if (provider === "codex" && viewport && ["pageup", "pagedown"].includes(key.name)) {
+            message = ""
             const { offset, visibleLines, starts, maxOffset } = viewport
             const shift = Math.max(1, visibleLines - 1) * (key.name === "pageup" ? -1 : 1)
             usageScroll = Math.max(0, Math.min(maxOffset, offset + shift))

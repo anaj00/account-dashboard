@@ -19,35 +19,122 @@ export function resumeSequence(token, pid, record, now = Date.now()) {
   return `\x1b]7577;${body}:mac=${createHash("sha256").update(`${body}:${token}`).digest("hex")}\x1b\\`
 }
 
-// The chat's first line, when a person started it (not a helper agent's or a reviewer's).
-export async function userChat(codexHome, id) {
+async function chatFile(codexHome, id) {
   const started = parseInt(id.replaceAll("-", "").slice(0, 12), 16)
   for (const offset of [0, -864e5, 864e5]) {
     const day = new Date(started + offset)
     const dir = path.join(codexHome, "sessions", String(day.getFullYear()),
       String(day.getMonth() + 1).padStart(2, "0"), String(day.getDate()).padStart(2, "0"))
     const name = (await fsp.readdir(dir).catch(() => [])).find((file) => file.endsWith(`${id}.jsonl`))
-    if (!name) continue
-    const input = createReadStream(path.join(dir, name))
-    try {
-      for await (const line of createInterface({ input })) {
-        const meta = JSON.parse(line).payload
-        return meta?.id === id && meta.thread_source === "user" && path.isAbsolute(meta.cwd ?? "") ? { id, cwd: meta.cwd } : null
-      }
-    } finally {
-      input.destroy()
-    }
+    if (name) return path.join(dir, name)
   }
   return null
 }
 
-// The chat this Codex process used last, from Codex's own log.
-export async function currentChat(codexHome, pid, since) {
-  const { DatabaseSync } = await import("node:sqlite")
+// The chat's first line, when a person started it (not a helper agent's or a reviewer's).
+export async function userChat(codexHome, id) {
+  const file = await chatFile(codexHome, id)
+  if (!file) return null
+  const input = createReadStream(file)
+  try {
+    for await (const line of createInterface({ input })) {
+      const meta = JSON.parse(line).payload
+      return meta?.id === id && meta.thread_source === "user" && path.isAbsolute(meta.cwd ?? "") ? { id, cwd: meta.cwd } : null
+    }
+  } finally {
+    input.destroy()
+  }
+  return null
+}
+
+// Whether Codex's own record ends inside a turn. Reads backwards, looking only at turn events.
+// A turn left open before `since` belongs to an earlier process that was killed.
+export async function turnOpen(codexHome, id, since) {
+  const file = await chatFile(codexHome, id)
+  if (!file) return true
+  const handle = await fsp.open(file, "r")
+  try {
+    let end = (await handle.stat()).size
+    let rest = Buffer.alloc(0)
+    while (end > 0) {
+      const size = Math.min(end, 1 << 18)
+      end -= size
+      const chunk = Buffer.alloc(size)
+      await handle.read(chunk, 0, size, end)
+      const data = Buffer.concat([chunk, rest])
+      const cut = end > 0 ? data.indexOf(10) : -1
+      if (end > 0 && cut < 0) { rest = data; continue }
+      rest = data.subarray(0, cut + 1)
+      for (const line of data.subarray(cut + 1).toString("utf8").split("\n").reverse()) {
+        if (!/"(task_started|task_complete|turn_aborted)"/.test(line)) continue
+        let event
+        try { event = JSON.parse(line) } catch { return true } // still being written
+        if (event.type !== "event_msg") continue
+        if (["task_complete", "turn_aborted"].includes(event.payload?.type)) return false
+        if (event.payload?.type === "task_started") return !(Date.parse(event.timestamp) < since)
+      }
+    }
+    return false
+  } finally {
+    await handle.close()
+  }
+}
+
+async function openLogs(codexHome) {
   const newest = (await fsp.readdir(codexHome)).map((file) => /^logs_(\d+)\.sqlite$/.exec(file)).filter(Boolean)
     .sort((a, b) => b[1] - a[1])[0]
   if (!newest) return null
-  const db = new DatabaseSync(path.join(codexHome, newest[0]), { readOnly: true })
+  const { DatabaseSync } = await import("node:sqlite")
+  return new DatabaseSync(path.join(codexHome, newest[0]), { readOnly: true })
+}
+
+export function parseLsof(output) {
+  const open = []
+  let pid
+  for (const line of output.split("\n")) {
+    if (line[0] === "p") pid = Number(line.slice(1))
+    const id = /^n.*[/\\]([a-f0-9-]{36})\.lock$/.exec(line)?.[1]
+    if (id && !open.some((o) => o.id === id && o.pid === pid)) open.push({ id, pid })
+  }
+  return open
+}
+
+// Every conversation some Codex process has open in this home, in or out of Herdr.
+// Codex locks a file per open conversation, including its helpers'.
+export async function openThreads(codexHome) {
+  const dir = path.join(codexHome, "thread-writer-locks")
+  const ids = (await fsp.readdir(dir).catch((e) => { if (e.code === "ENOENT") return []; throw e }))
+    .map((file) => /^([a-f0-9-]{36})\.lock$/.exec(file)?.[1]).filter(Boolean)
+  if (!ids.length) return []
+  if (process.platform !== "win32") {
+    // lsof exits 1 when any listed file is not open, which is the normal case here.
+    const output = await new Promise((resolve, reject) => execFile("/usr/sbin/lsof",
+      ["-nP", "-Fpn", "--", ...ids.map((id) => path.join(dir, `${id}.lock`))], { timeout: 10000 },
+      (error, out) => error && error.code !== 1 ? reject(new Error("Could not check open conversations")) : resolve(out)))
+    return parseLsof(output)
+  }
+  const held = []
+  for (const id of ids) {
+    let handle
+    try {
+      handle = await fsp.open(path.join(dir, `${id}.lock`), "r")
+      await handle.read(Buffer.alloc(1), 0, 1, 0)
+    } catch (error) {
+      if (error.code === "EBUSY") held.push(id)
+      else if (error.code !== "ENOENT") throw error
+    } finally { await handle?.close() }
+  }
+  const db = held.length ? await openLogs(codexHome) : null
+  try {
+    const last = db?.prepare("select process_uuid p from logs where thread_id = ? order by id desc limit 1")
+    return held.map((id) => ({ id, pid: Number(/^pid:(\d+):/.exec(last?.get(id)?.p ?? "")?.[1]) || null }))
+  } finally { db?.close() }
+}
+
+// The chat this Codex process used last, from Codex's own log.
+export async function currentChat(codexHome, pid, since) {
+  const db = await openLogs(codexHome)
+  if (!db) return null
   let rows
   try {
     rows = db.prepare(`select thread_id id from logs where ts >= ? and process_uuid like ? and thread_id is not null

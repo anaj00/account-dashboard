@@ -2,6 +2,7 @@ import { spawn } from "node:child_process"
 import { statSync } from "node:fs"
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { setTimeout as sleep } from "node:timers/promises"
 import { managedLaunch } from "./batch.js"
 import { codexPid, rememberChat } from "./bring-back.js"
 import { cliCommand } from "./commands.js"
@@ -119,8 +120,14 @@ export function launchInteractive(codexHome, env, command, prefix, initial) {
     })
     if (register && child.pid) {
       done.catch(() => {})
-      const pid = process.platform === "win32" ? await codexPid(child) : child.pid
+      let pid = process.platform === "win32" ? null : child.pid
       await register(pid, child.pid).catch(() => {})
+      // codex.exe can appear a moment after its npm wrapper. Without its pid this tab could never be verified.
+      for (let i = 0; !pid && i < 10 && child.exitCode === null; i++) {
+        pid = await codexPid(child)
+        if (pid) await register(pid, child.pid).catch(() => {})
+        else await sleep(500)
+      }
     }
     return done
   })

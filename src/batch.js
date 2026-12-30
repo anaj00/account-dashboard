@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { promisify } from "node:util"
-import { currentChat, userChat } from "./bring-back.js"
+import { currentChat, openThreads, turnOpen, userChat } from "./bring-back.js"
 
 const address = /^t[a-z0-9]+$/
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
@@ -16,14 +16,31 @@ const alive = pid => {
   if (!Number.isSafeInteger(pid) || pid <= 0) return false
   try { process.kill(pid, 0); return true } catch (e) { return e.code !== "ESRCH" }
 }
+// Windows briefly refuses to open, or to replace, a file another process is using.
+const busyFile = e => process.platform === "win32" && ["EPERM", "EACCES", "EBUSY"].includes(e.code)
 async function read(file) {
-  try { return JSON.parse(await fs.readFile(file, "utf8")) }
-  catch (e) { if (e.code === "ENOENT") return null; throw e }
+  for (let i = 0; ; i++) {
+    try { return JSON.parse(await fs.readFile(file, "utf8")) }
+    catch (e) {
+      if (e.code === "ENOENT") return null
+      if (i >= 40 || !busyFile(e)) throw e
+      await sleep(50)
+    }
+  }
 }
 async function write(file, data) {
   const temp = file + "." + randomUUID()
   await fs.writeFile(temp, JSON.stringify(data), { mode: 0o600, flag: "wx" })
-  await fs.rename(temp, file)
+  for (let i = 0; ; i++) {
+    try { return await fs.rename(temp, file) }
+    catch (e) {
+      if (i >= 40 || !busyFile(e)) {
+        await fs.rm(temp, { force: true })
+        throw e
+      }
+      await sleep(50)
+    }
+  }
 }
 
 // The launcher stays attached to its own TTY. Only a confirmed plan matching
@@ -45,28 +62,31 @@ export async function runLauncher(home, tab, start) {
       const run = { tab, owner: process.pid, nonce: randomUUID(), since: Date.now() - 1000 }
       await write(file, run)
       if (!resume && alive((await read(lock))?.owner)) throw new Error("Deck switch in progress. Try again after it finishes.")
-      await start(resume, async (pid, child) => {
+      const failed = await start(resume, async (pid, child) => {
         run.child = child
         run.pid = pid
         await write(file, run)
-      })
+      }).then(() => null, error => error)
       const plan = await read(lock)
       const row = plan?.rows.find(r => r.nonce === run.nonce)
-      if (!row) return
+      if (!row) {
+        if (failed) throw failed
+        return
+      }
       await write(file, { ...run, stopped: true })
-      if (!row.selected) return
-      const deadline = Date.now() + 120000
-      while (Date.now() < deadline) {
+      if (process.stdout.isTTY) process.stdout.write("Deck is switching accounts. This chat reopens here if it was selected.\r\n")
+      // Close only when told to. If Deck cancels or crashes, bring the chat back.
+      for (;;) {
         const state = await read(lock)
-        if (state?.id !== plan.id || !alive(state.owner)) return
+        if (state?.id !== plan.id || !alive(state.owner)) break
         if (state.ready) {
-          if (!uuid.test(row.id) || !await validDir(row.cwd)) throw new Error("Invalid resume target")
-          resume = row
+          if (!state.aborted && !row.selected) return
           break
         }
         await sleep(200)
       }
-      if (resume !== row) return
+      if (!uuid.test(row.id) || !await validDir(row.cwd)) throw new Error("Cannot reopen chat " + row.id + ". Its folder is missing.")
+      resume = row
     }
   } finally { await fs.rm(file, { force: true }) }
 }
@@ -78,131 +98,266 @@ async function validDir(cwd) {
 async function hc(...args) {
   try {
     const { stdout } = await promisify(execFile)("hc", args, {
-      timeout: 6000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
+      // Herdr can hold a send for 60 seconds while someone has an unsent draft.
+      // Giving up sooner could let /exit arrive after Deck has moved on.
+      timeout: args[0] === "send" ? 75000 : 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
     })
     if (args[0] === "ls") return JSON.parse(stdout).terminals
-  } catch { throw new Error("Herdr did not confirm " + args[0] + ". Check tabs before retrying.") }
-}
-
-export function idle(term) {
-  return term?.state === "live" && term.status?.state === "idle" && !term.status.kind &&
-    Object.values(term.records ?? {}).every(r => ["idle", "done"].includes(r.state))
-}
-
-async function identify(term, run, home) {
-  if (!idle(term)) throw new Error(run.tab + " is " + (term?.status?.state || "unverified"))
-  const pid = term.foreground?.pid
-  if (!pid || !alive(run.pid) || !/codex/i.test(term.status.app || term.foreground.name)) throw new Error(run.tab + " has no verified Codex process")
-  let chat
-  if (process.platform === "darwin") {
-    const label = JSON.parse(term.labels?.["heeler.chat"] || "null")
-    if (label?.pid === pid && uuid.test(label.session) && term.foreground.name === "codex") {
-      const { stdout } = await promisify(execFile)("/usr/sbin/lsof", ["-p", String(pid), "-Fn"])
-      if (stdout.split("\n").includes("n" + path.join(home, "thread-writer-locks", label.session + ".lock")))
-        chat = await userChat(home, label.session)
-    }
-  } else if ([run.pid, run.owner, run.child].includes(pid)) {
-    chat = await currentChat(home, run.pid, run.since)
+    if (args[0] === "get") return JSON.parse(stdout)
+  } catch (e) {
+    let kind
+    try { kind = JSON.parse(e.stderr).error.kind } catch { /* No structured reason. */ }
+    if (args[0] === "send" && ["status_mismatch", "blocked", "finished", "not_found"].includes(kind))
+      throw Object.assign(new Error(args[1] + " is no longer idle"), { refused: true })
+    throw new Error("Herdr did not confirm " + args[0] + ". Check tabs before retrying.")
   }
-  if (!chat || !uuid.test(chat.id) || !await validDir(chat.cwd))
-    throw new Error(run.tab + " cannot verify thread or folder")
-  return { ...chat, tab: run.tab, nonce: run.nonce, owner: run.owner, turn: term.turn, pid }
 }
 
-export async function inspectTabs(home, partial = false) {
+// hc ls returns compact rows. Only hc get supplies process and child status.
+export async function terminalDetails(tabs, query = hc) {
+  const list = await query("ls", "--json")
+  return Promise.all(list.filter(t => address.test(t.address)).map(async summary => {
+    const tab = summary.address
+    if (!tabs.has(tab) && !/codex/i.test(summary.agent || "")) return summary
+    const detail = await query("get", tab, "--json")
+    if (detail?.address !== tab) throw new Error(tab + " could not be verified")
+    return { ...detail, agent: summary.agent }
+  }))
+}
+
+// Why a tab must not be asked to exit, going by Herdr. Null means its turn is over.
+// "error" and "done" are finished turns too, but Codex's own record must agree.
+export function busyReason(term) {
+  const { state, kind } = term?.status ?? {}
+  if (term?.state !== "live") return "terminal closed"
+  if (state === "blocked" || kind) return "waiting for your answer"
+  if (state === "working") return "working"
+  if (Object.values(term.records ?? {}).some(r => !["idle", "done"].includes(r.state))) return "helper still working"
+  return ["idle", "done", "error"].includes(state) ? null : "status unknown"
+}
+
+export function isCodex(term) {
+  const front = term.foreground
+  // A status left behind by a Codex that crashed back to the shell is not a running Codex.
+  if (front && front.pid === term.pid && /^-?(powershell|pwsh|cmd|nu|bash|zsh|fish|sh)(\.exe)?$/i.test(front.name)) return false
+  return /codex/i.test(term.agent || "") || /codex/i.test(term.status?.app || "") || /^codex(\.exe)?$/i.test(front?.name || "") ||
+    Boolean(front?.argv?.some(a => /(^|[\\/])codex-isolated(\.js)?$/i.test(a)))
+}
+
+async function findChat(term, run, home, threads) {
+  if (process.platform === "win32") return currentChat(home, run.pid, run.since)
+  // The process that holds a conversation's lock is the one writing it.
+  const pid = term.foreground.pid
+  const chats = (await Promise.all(threads.filter(t => t.pid === pid).map(t => userChat(home, t.id)))).filter(Boolean)
+  if (chats.length < 2) return chats[0]
+  let label
+  try { label = JSON.parse(term.labels["heeler.chat"]) } catch { return null }
+  return label?.pid === pid ? chats.find(c => c.id === label.session) : null
+}
+
+async function describe(term, run, home, threads) {
+  const pid = term.foreground?.pid
+  const row = { tab: run.tab, nonce: run.nonce, owner: run.owner, turn: term.turn, pid, manual: term.status?.state !== "idle" }
+  const codex = process.platform === "win32" ? run.pid : pid
+  if (!codex || !alive(codex) || !isCodex(term)) return { ...row, problem: "Codex is still starting. If this stays, reopen the chat" }
+  const chat = await findChat(term, run, home, threads)
+  if (chat && uuid.test(chat.id)) Object.assign(row, { id: chat.id, cwd: chat.cwd })
+  row.problem = busyReason(term)
+  if (row.problem) return row
+  if (!row.id) return { ...row, problem: "no saved chat found. Type /exit there" }
+  if (!await validDir(row.cwd)) return { ...row, problem: "chat folder is missing" }
+  if (await turnOpen(home, row.id, run.since)) return { ...row, problem: "working" }
+  for (const { id } of threads.filter(t => t.pid === codex && t.id !== row.id))
+    if (await turnOpen(home, id, run.since)) return { ...row, problem: "helper still working" }
+  return row
+}
+
+// Every tab that shares this login, plus anything that must be closed first.
+// Rows with a problem block the switch. They are listed together, never one at a time.
+export async function inspectTabs(home, io = {}) {
   if (!supported(home)) throw new Error("Use the default Deck home on Windows or Mac")
   const dir = root(home)
   const files = await fs.readdir(dir).catch(e => { if (e.code === "ENOENT") return []; throw e })
-  const runs = new Map()
-  const parked = new Map()
+  const runs = []
   for (const file of files.filter(f => /^\d+\.json$/.test(f))) {
     const run = await read(path.join(dir, file))
-    if (!run || !alive(run.owner)) continue
-    if (run.stopped) { parked.set(run.tab, run.owner); continue }
-    if (runs.has(run.tab)) throw new Error("Duplicate launcher in " + run.tab)
-    runs.set(run.tab, run)
+    if (run && alive(run.owner)) runs.push(run)
   }
-  const terms = (await hc("ls", "--json")).filter(t => address.test(t.address))
-  for (const t of terms) {
-    if (runs.has(t.address) || (parked.has(t.address) && parked.get(t.address) === t.foreground?.pid)) continue
-    if (/codex/i.test(t.status?.app || "") || /^codex(\.exe)?$/i.test(t.foreground?.name || "") ||
-        t.foreground?.argv?.some(a => /codex-isolated(\.js)?$/i.test(a)))
-      throw new Error(t.address + " has unmanaged Codex. Close it before switching.")
-  }
+  const terms = await terminalDetails(new Set(runs.map(r => r.tab)), io.query)
+  const threads = await (io.threads ?? openThreads)(home)
   const rows = []
-  for (const run of runs.values()) {
-    let row
-    try { row = await identify(terms.find(t => t.address === run.tab), run, home) }
-    catch (error) {
-      if (partial) continue
-      throw error
+  const known = new Set()
+  for (const term of terms) {
+    const pid = term.foreground?.pid
+    // A closed tab's record can outlive it, and Windows reuses process numbers.
+    // The tab's foreground process says which record is real.
+    const mine = runs.filter(r => r.tab === term.address &&
+      (process.platform === "win32" ? [r.owner, r.child, r.pid].includes(pid) : !r.stopped || r.owner === pid))
+    if (mine.length === 1 && mine[0].stopped) continue
+    if (mine.length === 1) {
+      const codex = process.platform === "win32" ? mine[0].pid : pid
+      if (codex) known.add(codex)
+      if (process.platform === "win32" || isCodex(term) || pid !== term.pid) rows.push(await describe(term, mine[0], home, threads))
+    } else if (mine.length || isCodex(term)) {
+      if (pid) known.add(pid)
+      rows.push({ tab: term.address, problem: "opened outside this Deck. /exit, quit Deck there, reopen" })
     }
-    if (rows.some(r => r.id === row.id)) throw new Error("Duplicate thread in " + row.tab)
-    rows.push(row)
   }
+  // The name shown in Herdr. Commands and checks still use the address, which never changes.
+  const names = new Map(terms.map(t => [t.address, (t.labels?.where || t.name || "").replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim()]))
+  for (const row of rows) {
+    const name = names.get(row.tab)
+    if (name) row.name = rows.some(r => r !== row && names.get(r.tab) === name) ? name + " (" + row.tab + ")" : name
+  }
+  for (const row of rows)
+    if (!row.problem && rows.some(r => r !== row && r.id === row.id)) row.problem = "same chat is open in another tab"
+  for (const pid of new Set(threads.filter(t => !known.has(t.pid)).map(t => t.pid)))
+    rows.push({ tab: "other", problem: "Codex " + (pid ? "process " + pid : "elsewhere") + " uses this login. Close it" })
   return rows
 }
 
+export const tabName = row => row.name || row.tab
+
+export function blockers(rows) {
+  return rows.filter(r => r.problem).map(r => tabName(r) + " " + r.problem).join("; ")
+}
+
 export function checkPlan(expected, actual) {
+  const blocked = blockers(actual)
+  if (blocked) throw new Error(blocked)
   if (expected.length !== actual.length || expected.some(row => !actual.some(other =>
-    ["tab", "nonce", "id", "cwd", "turn", "pid"].every(k => row[k] === other[k]))))
+    ["tab", "nonce", "id", "cwd", "turn", "pid", "manual"].every(k => row[k] === other[k]))))
     throw new Error("Tabs changed. Refresh and review again.")
 }
 
+// Taking the lock is a single step, so launchers never read a half-written plan.
+async function takeLock(lock, plan) {
+  const temp = lock + "." + plan.id
+  await fs.writeFile(temp, JSON.stringify(plan), { flag: "wx", mode: 0o600 })
+  try {
+    const old = await read(lock).catch(() => ({ owner: process.pid }))
+    if (old && !alive(old.owner)) await fs.rm(lock, { force: true })
+    await fs.link(temp, lock)
+  } catch {
+    throw new Error("Another switch is running. Check deck-tabs/switch before retrying.")
+  } finally { await fs.rm(temp, { force: true }) }
+}
+
 export async function switchTabs(home, rows, verify, activate, io = {}) {
-  const inspect = io.inspect ?? (partial => inspectTabs(home, partial))
+  const inspect = io.inspect ?? (() => inspectTabs(home))
   const exit = io.exit ?? (tab => hc("send", tab, "/exit", "--if", "idle", "--json"))
+  const limits = { manual: 60000, exit: 15000, back: 45000, ...io.limits }
   const dir = root(home)
   const lock = path.join(dir, "switch")
   const plan = { id: randomUUID(), owner: process.pid, rows }
   const selected = rows.filter(r => r.selected)
-  if (!selected.length || rows.some(r => !address.test(r.tab) || !uuid.test(r.id)) ||
+  if (!selected.length || rows.some(r => r.problem || !address.test(r.tab) || !uuid.test(r.id)) ||
       new Set(rows.map(r => r.id)).size !== rows.length) throw new Error("Invalid selection")
+  const runOf = row => read(path.join(dir, row.owner + ".json"))
+  const exited = async row => {
+    const run = await runOf(row)
+    if (run ? run.nonce !== row.nonce : row.selected) throw new Error(tabName(row) + " launcher lost")
+    return !run || Boolean(run.stopped)
+  }
   await fs.mkdir(dir, { recursive: true, mode: 0o700 })
-  await fs.writeFile(lock, JSON.stringify(plan), { flag: "wx", mode: 0o600 })
-    .catch(() => { throw new Error("Switch locked. Check deck-tabs/switch before retrying.") })
+  await takeLock(lock, plan)
   let stage = "Login unchanged"
+  let failure
+  const asked = new Set()
   try {
     await verify()
     checkPlan(rows, await inspect())
-    await write(path.join(dir, "last.json"), { rows: rows.map(({ tab, id, cwd, selected }) =>
-      ({ tab, id, cwd, selected: Boolean(selected) })) })
-    let pending = [...rows]
-    for (const row of rows) {
-      checkPlan(pending, await inspect())
-      await exit(row.tab)
-      pending = pending.slice(1)
-      for (let i = 0; ; i++) {
-        const run = await read(path.join(dir, row.owner + ".json"))
-        if (row.selected && run?.nonce !== row.nonce) throw new Error(row.tab + " launcher lost")
-        if (!run || run.stopped) break
-        if (i >= 24) throw new Error(row.tab + " did not exit")
-        await sleep(200)
+    await write(path.join(dir, "last.json"), { rows: rows.map(({ tab, name, id, cwd, selected }) =>
+      ({ tab, name, id, cwd, selected: Boolean(selected) })) })
+    // Herdr can only make a send conditional on "idle". Without that condition,
+    // /exit could land in a turn that just started. Wait for the tab to turn idle
+    // (as it can when a person opens it), or for the person to type /exit.
+    let manual = rows.filter(r => r.manual)
+    for (const row of manual) asked.add(row)
+    const deadline = Date.now() + limits.manual
+    let shown
+    while (manual.length) {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
+      const prompt = "Click into " + manual.map(tabName).join(", ") + ". If it stays open, type /exit there. (" + left + "s)"
+      if (prompt !== shown) io.progress?.(prompt)
+      shown = prompt
+      await sleep(250)
+      const done = await Promise.all(manual.map(exited))
+      manual = manual.filter((_, i) => !done[i])
+      const live = await inspect().catch(() => [])
+      for (const row of manual) {
+        if (!live.some(r => !r.problem && !r.manual && ["tab", "nonce", "id", "turn"].every(k => r[k] === row[k]))) continue
+        row.manual = false
+        asked.delete(row)
       }
+      manual = manual.filter(r => r.manual)
+      if (manual.length && Date.now() >= deadline)
+        throw new Error("Still open: " + manual.map(tabName).join(", "))
+    }
+    let pending = rows.filter(r => !r.manual)
+    for (const row of pending) {
+      io.progress?.("Closing " + tabName(row) + ". Leave the tabs alone.")
+      checkPlan(pending, await inspect())
+      asked.add(row)
+      try { await exit(row.tab) } catch (e) {
+        if (!e.refused) throw e
+        // The person may have typed /exit first.
+        await sleep(1000)
+        if (await exited(row)) {
+          pending = pending.slice(1)
+          continue
+        }
+        asked.delete(row)
+        throw new Error(tabName(row) + " is no longer idle")
+      }
+      pending = pending.slice(1)
+      for (const end = Date.now() + limits.exit; !await exited(row); await sleep(200))
+        if (Date.now() >= end) throw new Error(tabName(row) + " did not exit")
     }
     await verify()
     checkPlan([], await inspect())
     for (const row of selected) {
-      const run = await read(path.join(dir, row.owner + ".json"))
-      if (!run?.stopped || run.nonce !== row.nonce || !alive(row.owner) || !await validDir(row.cwd))
-        throw new Error(row.tab + " no longer ready")
+      if (!await exited(row) || !alive(row.owner) || !await validDir(row.cwd))
+        throw new Error(tabName(row) + " no longer ready")
     }
-    stage = "Verify active login"
+    stage = "Check which login is active"
     await activate()
     stage = "Login switched"
-    await write(lock, { ...plan, ready: true })
-    const missing = new Set(selected.map(r => r.tab))
-    for (let i = 0; i < 40; i++) {
-      await sleep(500)
-      const live = await inspect(true).catch(() => [])
-      for (const row of selected) {
-        if (live.some(r => r.tab === row.tab && r.id === row.id && r.cwd === row.cwd && r.nonce !== row.nonce))
-          missing.delete(row.tab)
+  } catch (e) { failure = e }
+
+  // Success or not, every chat Deck closed is told what to do before the lock goes.
+  const back = [], waiting = new Set(failure ? asked : selected)
+  try {
+    await write(lock, { ...plan, ready: true, aborted: Boolean(failure) })
+    if (waiting.size) io.progress?.(failure ? "Stopped. Reopening closed tabs..." : "Login switched. Reopening tabs...")
+    const closing = failure ? [] : rows.filter(r => !r.selected)
+    for (const end = Date.now() + limits.back; Date.now() < end;) {
+      const live = waiting.size ? await inspect().catch(() => []) : []
+      for (const row of waiting) {
+        if (live.some(r => r.tab === row.tab && r.id === row.id && r.cwd === row.cwd && r.nonce !== row.nonce)) {
+          back.push(tabName(row))
+          waiting.delete(row)
+        }
       }
-      if (!missing.size) return "Resumed " + selected.length + " tabs"
+      const parked = await Promise.all(closing.map(async r => (await runOf(r))?.nonce === r.nonce))
+      // After a cancelled switch, a tab that never closed is simply still open.
+      const open = failure ? await Promise.all([...waiting].map(async r => {
+        const run = await runOf(r)
+        return run?.nonce === r.nonce && !run.stopped && r.manual
+      })) : [false]
+      if (!parked.some(Boolean) && (!waiting.size || open.length && open.every(Boolean))) break
+      await sleep(500)
     }
-    return "Switched. Check before retrying: " + [...missing].join(", ")
+    for (const row of failure ? waiting : []) {
+      const run = await runOf(row)
+      if (run?.nonce === row.nonce && !run.stopped) waiting.delete(row)
+    }
   } catch (e) {
-    throw new Error(stage + ". " + e.message)
-  } finally { await fs.unlink(lock) }
+    failure ??= e
+  } finally { await fs.rm(lock, { force: true }) }
+
+  const missing = [...waiting].map(tabName).join(", ")
+  const check = missing ? " Not confirmed: " + missing + ". Check those tabs before retrying." : ""
+  if (failure) throw new Error(stage + ". " + failure.message + "." + (back.length ? " Reopened " + back.join(", ") + "." : "") + check)
+  return "Resumed " + back.length + " of " + selected.length + (selected.length === 1 ? " tab." : " tabs.") + check
 }
