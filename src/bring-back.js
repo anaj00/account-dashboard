@@ -62,7 +62,15 @@ export async function currentChat(codexHome, pid, since) {
   return null
 }
 
-function codexPid(child) {
+const pendingPids = new WeakMap()
+export async function codexPid(child) {
+  if (!pendingPids.has(child)) pendingPids.set(child, lookupPid(child))
+  const pid = await pendingPids.get(child)
+  if (!pid) pendingPids.delete(child)
+  return pid
+}
+
+function lookupPid(child) {
   if (path.basename(child.spawnfile).toLowerCase() === "codex.exe") return Promise.resolve(child.pid)
   return new Promise((resolve) => execFile("powershell.exe", ["-NoProfile", "-Command",
     `(Get-CimInstance Win32_Process -Filter "ParentProcessId=${child.pid} and Name='codex.exe'").ProcessId`],

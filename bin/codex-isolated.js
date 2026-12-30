@@ -5,6 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import process from "node:process"
 import { rememberChat } from "../src/bring-back.js"
+import { launchInteractive } from "../src/sessions.js"
 import { cliCommand } from "../src/commands.js"
 
 const env = {
@@ -54,7 +55,12 @@ if (interactive && !noDaemon) {
 await fsp.mkdir(env.CODEX_HOME, { recursive: true, mode: 0o700 })
 await fsp.chmod(env.CODEX_HOME, 0o700).catch(() => {})
 const launchArgs = [...prefix, ...(interactive && !noDaemon ? ["--no-daemon"] : []), ...args]
-// Heeler identifies agents by the foreground process. Replace this wrapper and let env resolve Codex on PATH.
+// Keep a launcher attached to the original Herdr terminal during a confirmed switch.
+if (interactive && env.HC_TERMINAL_ID && process.stdin.isTTY && ["win32", "darwin"].includes(process.platform)) {
+  try { await launchInteractive(env.CODEX_HOME, env, command, prefix, launchArgs) }
+  catch (e) { console.error(e.message); process.exitCode = 1 }
+  process.exit(process.exitCode || 0)
+}
 if (interactive && process.platform !== "win32" && typeof process.execve === "function") {
   process.execve("/usr/bin/env", ["env", command, ...launchArgs], env)
 }

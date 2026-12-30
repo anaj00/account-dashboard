@@ -88,7 +88,20 @@ Start the dashboard with `deck`. It opens in Sessions, with a compact usage pane
 | D | Delete the selected saved profile: Y confirms, N / Esc cancels |
 | Q | Quit |
 
-Close running Codex sessions before switching accounts. Launch new sessions with `codex-isolated` or pick a session in the dashboard after switching. OpenCode V2 switches through its background service; no restart is needed. Switch between turns, not while a response is running.
+For a regular switch with Enter, close running Codex sessions before switching accounts. Launch new sessions with `codex-isolated` or pick a session in the dashboard after switching. OpenCode V2 switches through its background service; no restart is needed. Switch between turns, not while a response is running.
+
+### Switch & Resume in Herdr (experimental)
+
+Use the default `~/.codex-dashboard` on Windows or macOS. Start agents with the updated `codex-isolated` or Deck session picker. Windows needs Node with `node:sqlite`. Mac needs the Heeler Chat hook described below. Run Deck in a separate tab.
+
+1. Save drafts and close other clients using this home, including clients outside Herdr. Deck can only check local managed launchers and recognizable Codex terminals in the local Herdr core.
+2. Open Usage and highlight an authorized saved Codex login with quota. Press **B**. Working, blocked, unidentified or unverified agents prevent the batch. After they finish, try B again.
+3. Use the arrows and Space to select tabs to reopen. A toggles all. Enter reviews, Esc backs out and Y confirms. **All listed agents exit**, including unchecked ones. Leave the terminals alone while switching.
+4. Deck rechecks quota and tabs, requests `/exit` through Herdr with an idle condition, waits for exit, rechecks quota and changes the shared login once. The selected launchers resume their exact thread IDs with the recorded folder. No task prompt is replayed. Per-launch overrides are not replayed either.
+
+Older launchers and already closed terminals cannot participate. The regular Enter switch remains a separate manual action. Usage numbers can change, and cross-account access to a thread depends on Codex and the workspace. Herdr status and exit requests are separate operations, so avoid other switches, queued input and new work during the batch.
+
+If a switch stops partway through, some agents may already have exited. Check Usage and the original terminals before doing anything else. Deck does not retry or roll back automatically. `~/.codex-dashboard/deck-tabs/last.json` holds the last plan's terminal addresses, thread IDs, folders and selections. Resume only missing threads in their original shell with `codex-isolated resume --cd "<folder>" -- <thread-id>`. A timeout means unverified. After a crash, only clear a leftover `deck-tabs/switch` file after confirming its owner and the batch are no longer running.
 
 `codex-isolated` starts interactive Codex sessions with `--no-daemon` so they don't reuse the shared background server. If your Codex version doesn't support that flag, update Codex before launching an isolated session. Commands like `codex-isolated login` are unchanged.
 

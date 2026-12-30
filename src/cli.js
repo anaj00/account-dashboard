@@ -1,3 +1,4 @@
+import { inspectTabs, switchTabs } from "./batch.js"
 import crypto from "node:crypto"
 import { spawn } from "node:child_process"
 import fs from "node:fs"
@@ -362,6 +363,16 @@ export function formatLimits(snapshot) {
 }
 
 function ansi(code, text) { return `\x1b[${code}m${text}\x1b[0m` }
+export function availableQuota(snapshot) {
+  const limits = snapshot?.limits?.rate_limit ?? snapshot?.limits
+  if (!limits || limits.allowed === false || limits.limit_reached ||
+      !(limits.primary_window || limits.primary)) return false
+  return quotaWindows(snapshot).every(([, window]) => {
+    const used = usagePercent(window)
+    return used !== null && used < 100
+  })
+}
+
 function quotaWindows(snapshot) {
   if (!snapshot) return []
   const source = snapshot.limits?.rate_limit ?? snapshot.limits
@@ -518,7 +529,7 @@ function accountDashboard(rows, selected, message, terminalWidth, provider, heig
   const status = active ? `Signed in as ${active.name}` : "No saved login active"
   const header = dashboardHeader(provider, width, status)
   const actions = [["↑↓", "select"], ["Enter", "switch"], ["?", "keys"], ["Q", "quit"]]
-  if (provider === "codex" && rows.length) actions.splice(2, 0, ["L", "re-login"])
+  if (provider === "codex" && rows.length) actions.splice(2, 0, ["B", "switch & resume"], ["L", "re-login"])
   if (showHelp) {
     actions.push(["Tab", "next tab"], ["O", "sign in"], ["A", "save login"])
     if (provider === "codex") actions.push(["R", "refresh"])
@@ -731,7 +742,7 @@ async function runOpenCodeLogin(stdin, stdout) {
   }))
 }
 
-export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = process.stdin, stdout = process.stdout, initialTab = "sessions") {
+export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = process.stdin, stdout = process.stdout, initialTab = "sessions", discover = inspectTabs) {
   if (!stdin.isTTY || !stdout.isTTY) throw new Error("The terminal UI requires an interactive terminal")
   readline.emitKeypressEvents(stdin)
   stdin.setRawMode(true)
@@ -748,11 +759,78 @@ export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = proces
   const pendingUsage = new Map()
   let showHelp = false
   let usageScroll = null
+  let batch
+  const batchView = () => {
+    const { tabs, index, name, review } = batch
+    const width = Math.max(10, (stdout.columns || 80) - 1)
+    const count = Math.max(1, (stdout.rows || 24) - 7)
+    const offset = Math.max(0, Math.min(index - Math.floor(count / 2), tabs.length - count))
+    const lines = [
+      "Switch & Resume  >  " + name + "    " + (index + 1) + "/" + tabs.length,
+      "Exit all " + tabs.length + " agents. Reopen checked tabs only.",
+      "Save drafts first. Close other clients sharing this login.",
+      "",
+      ...tabs.slice(offset, offset + count).map((r, i) =>
+        (i + offset === index ? "> " : "  ") + (r.selected ? "[x] " : "[ ] ") +
+        r.tab + "  " + r.id.slice(-8) + "  " + r.cwd),
+      "",
+      message || (review ? "Y confirm switch and resume " + tabs.filter(r => r.selected).length + "   Esc back" :
+        "Up/Down move   Space toggle   A all   Enter review   Esc cancel"),
+    ]
+    return lines.map(line => clip(line.replace(/[\p{Cc}\p{Cf}]/gu, " "), width)).join("\n")
+  }
+  const batchKey = async key => {
+    if (!batch) {
+      const target = rows[selected]
+      if (!target || target.active || !availableQuota(target.snapshot))
+        throw new Error("Select another saved login with available quota")
+      const tabs = await discover(paths.codexHome)
+      if (!tabs.length) throw new Error("No managed tabs. Start codex-isolated in Herdr.")
+      const file = path.join(accountDir(paths.accounts, target.name), "auth.json")
+      const identity = await readJson(file)
+      const source = await readJson(paths.auth)
+      const verify = async () => {
+        const saved = validateAuth(await readJson(file), file)
+        if (!sameAccount(identity, saved) || sameAccount(source, saved) ||
+            !sameAccount(source, await readJson(paths.auth))) throw new Error("Login changed")
+        if (!availableQuota(await fetchUsage(file, saved))) throw new Error("Quota unavailable")
+      }
+      batch = { name: target.name, tabs, index: 0, verify, review: false }
+      message = ""
+      return
+    }
+    const { tabs, index, name, verify, review } = batch
+    message = ""
+    if (key === "escape") {
+      if (review) batch.review = false
+      else batch = null
+    } else if (review && key !== "up" && key !== "down") {
+      if (key !== "y") return
+      message = "Checking tabs and switching... Leave these tabs alone."
+      draw()
+      try {
+        message = await switchTabs(paths.codexHome, tabs, verify, () => switchCodex(paths, name))
+      } finally {
+        batch = null
+        await load()
+      }
+    } else if (key === "up") batch.index = Math.max(0, index - 1)
+    else if (key === "down") batch.index = Math.min(tabs.length - 1, index + 1)
+    else if (key === "space") tabs[index].selected = !tabs[index].selected
+    else if (key === "a") {
+      const all = tabs.every(r => r.selected)
+      for (const row of tabs) row.selected = !all
+    } else if (key === "return") {
+      if (tabs.some(r => r.selected)) batch.review = true
+      else message = "Choose at least one tab"
+    }
+  }
   let viewport
   const filterSessions = () => sessions.filter((session) =>
     `${sessionLabel(session)} ${sessionFolder(session)} ${session.id}`.toLowerCase().includes(search.toLowerCase()),
   )
   const draw = () => {
+    if (batch) return stdout.write(`\x1b[H\x1b[2J${batchView()}`)
     const width = stdout.columns || 80
     const height = stdout.rows || 24
     if (provider === "sessions") {
@@ -843,6 +921,12 @@ export async function runTui(paths, fetchImpl = globalThis.fetch, stdin = proces
               pendingDelete = null
               message = "Delete cancelled."
             }
+            draw()
+            return
+          }
+          if (batch || (provider === "codex" && key.name === "b" && !key.ctrl)) {
+            busy = true
+            try { await batchKey(key.ctrl || key.meta ? "" : key.name) } finally { busy = false }
             draw()
             return
           }

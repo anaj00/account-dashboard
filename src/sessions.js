@@ -2,7 +2,8 @@ import { spawn } from "node:child_process"
 import { statSync } from "node:fs"
 import path from "node:path"
 import { createInterface } from "node:readline"
-import { rememberChat } from "./bring-back.js"
+import { managedLaunch } from "./batch.js"
+import { codexPid, rememberChat } from "./bring-back.js"
 import { cliCommand } from "./commands.js"
 
 async function withAppServer(codexHome, env, use) {
@@ -91,23 +92,37 @@ export function resumeSession(codexHome, id, env = process.env, cwd) {
     ? ["--cd", cwd]
     : []
   const resumeArgs = [...args, "--no-daemon", "resume", ...directory, "--", id]
-  // Give Codex its own foreground process group for Heeler. Bash returns the
-  // terminal to Deck on exit. Pass all user values as positional arguments.
-  const useJobControl = process.platform === "darwin" && env.HC_TERMINAL_ID && process.stdin.isTTY
-  const program = useJobControl ? "/bin/bash" : command
-  const launchArgs = useJobControl
-    ? ["--noprofile", "--norc", "-ic", '"$@"; exit $?', "deck", command, ...resumeArgs]
-    : resumeArgs
-  return new Promise((resolve, reject) => {
-    const child = spawn(program, launchArgs, {
-      env: { ...env, CODEX_HOME: codexHome }, stdio: "inherit",
+  return launchInteractive(codexHome, env, command, args, resumeArgs)
+}
+
+export function launchInteractive(codexHome, env, command, prefix, initial) {
+  return managedLaunch(codexHome, env, async (resume, register) => {
+    const resumeArgs = resume ? [...prefix, "--no-daemon", "resume", "--cd", resume.cwd, "--", resume.id] : initial
+    // Give Codex its own foreground process group for Heeler. Bash returns the
+    // terminal to Deck on exit. Pass all user values as positional arguments.
+    const useJobControl = process.platform === "darwin" && env.HC_TERMINAL_ID && process.stdin.isTTY
+    const program = useJobControl ? "/bin/bash" : command
+    const launchArgs = useJobControl
+      ? ["--noprofile", "--norc", "-ic", '"$@"; exit $?', "deck", command, ...resumeArgs]
+      : resumeArgs
+    let child
+    const done = new Promise((resolve, reject) => {
+      child = spawn(program, launchArgs, {
+        env: { ...env, CODEX_HOME: codexHome }, stdio: "inherit",
+      })
+      rememberChat(child, codexHome, env)
+      child.once("error", reject)
+      child.once("close", (code, signal) => {
+        if (code === 0) resolve()
+        else reject(new Error(`Codex exited with ${signal || code}`))
+      })
     })
-    rememberChat(child, codexHome, env)
-    child.once("error", reject)
-    child.once("close", (code, signal) => {
-      if (code === 0) resolve()
-      else reject(new Error(`Codex exited with ${signal || code}`))
-    })
+    if (register && child.pid) {
+      done.catch(() => {})
+      const pid = process.platform === "win32" ? await codexPid(child) : child.pid
+      await register(pid, child.pid).catch(() => {})
+    }
+    return done
   })
 }
 
