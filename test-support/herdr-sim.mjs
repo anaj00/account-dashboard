@@ -33,7 +33,7 @@ if (role === "preload") {
   process.stdin.setRawMode = on => { process.stdin.isRaw = on }
   process.stdout.columns = 110
   process.stdout.rows = 30
-  if (process.env.HC_TERMINAL_ID) process.env.SIM_OWNER = String(process.pid)
+  if (process.env.HC_TERMINAL_ID || process.argv.includes("--herdr-tab")) process.env.SIM_OWNER = String(process.pid)
   const real = childProcess.execFile
   const execFile = (file, args, options, done) => file === "hc"
     ? real(process.execPath, [self, "hc", ...args], options, done) : real(file, args, options, done)

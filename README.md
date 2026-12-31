@@ -94,6 +94,8 @@ For a regular switch with Enter, close running Codex sessions before switching a
 
 Moves your open Codex chats to another saved login. Works with the default `~/.codex-dashboard` on Windows and macOS. Start chats with `codex-isolated` or Deck's session picker, and run the switch from a separate Deck tab. Windows needs Node with `node:sqlite`.
 
+On Windows, newly launched tabs save a Deck resume command for Herdr to replay after a PC restart. It carries the exact thread and terminal ID and uses the saved working directory. A conflicting terminal ID stops the restore. Existing launchers keep their old command until you quit the launcher and reopen the conversation once.
+
 1. Save drafts. Open **Usage**, highlight a saved login with quota and press **B**.
 2. Deck lists every tab sharing the login. All chats start checked. Space unchecks one, A toggles all. **Unchecked chats are closed too**, because they share the login, but they are not reopened.
 3. Press **Enter** to check again and review, then **Y** to confirm. Nothing is closed before Y.

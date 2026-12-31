@@ -38,8 +38,8 @@ async function setup(t, count) {
   const base = { SystemRoot: system, windir: system, TEMP: os.tmpdir(), TMP: os.tmpdir(), USERPROFILE: dir, HOME: dir, SIM_WORLD: world,
     PATH: [bin, path.join(system, "System32"), path.join(system, "System32", "WindowsPowerShell", "v1.0")].join(";") }
   const children = []
-  const start = (script, env, cwd = repo) => {
-    const child = spawn(process.execPath, ["--no-warnings", "--import", pathToFileURL(sim).href, path.join(repo, "bin", script)],
+  const start = (script, env, cwd = repo, args = []) => {
+    const child = spawn(process.execPath, ["--no-warnings", "--import", pathToFileURL(sim).href, path.join(repo, "bin", script), ...args],
       { env: { ...base, ...env }, cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true })
     child.text = ""
     child.stdout.on("data", d => { child.text += d.toString().replace(/\x1b\[[\d;?]*[a-zA-Z]/g, m => m.endsWith("J") ? "\f" : "") })
@@ -70,7 +70,7 @@ async function setup(t, count) {
     const tab = "t" + i, folder = path.join(dir, "project " + i)
     await fs.mkdir(folder)
     await fs.writeFile(path.join(world, tab + ".tab.json"), JSON.stringify({ pid: 1, status: null, turn: 0, foreground: null }))
-    launch[tab] = start("codex-isolated.js", { HC_TERMINAL_ID: tab, SIM_CWD: folder }, folder)
+    launch[tab] = start("codex-isolated.js", { HC_TERMINAL_ID: tab, SIM_CWD: folder, OSC7577_TOKEN: "simulated" }, folder)
   }
   await until(async () => (await runs()).filter(r => r.pid).length === count, "launchers register codex.exe")
   const before = Object.fromEntries((await events()).filter(e => e[0] === "start").map(e => [e[1], e[2]]))
@@ -88,10 +88,44 @@ async function setup(t, count) {
   }
   const login = async () => JSON.parse(await fs.readFile(path.join(home, "auth.json"), "utf8")).tokens.access_token
   const starts = async tab => (await events()).filter(e => e[0] === "start" && e[1] === tab).map(e => ({ id: e[2], login: e[3], how: e[4], cwd: e.slice(5).join(" ") }))
-  return { dir, world, home, before, deck, launch, screen, see, press, openPicker, login, starts, events, status, type, until, runs }
+  return { dir, world, home, before, deck, start, launch, screen, see, press, openPicker, login, starts, events, status, type, until, runs }
 }
 
 describe("Switch & Resume end to end", { concurrency: 3 }, () => {
+test("Windows reboot replays the saved Deck command and can switch the restored tab", windows, async t => {
+  const s = await setup(t, 1)
+  const record = /:argv=([^:]+):cwd=([^:]+):mac=/
+  await s.until(() => record.test(s.launch.t1.text), "Herdr receives the restore command")
+  const [, args, dir] = record.exec(s.launch.t1.text)
+  const decode = value => Buffer.from(value, "base64").toString()
+  const [node, script, ...argv] = args.split(",").map(decode)
+  assert.equal(node, process.execPath)
+  assert.equal(script, path.join(repo, "bin", "codex-account.js"))
+  assert.deepEqual(argv, ["resume", s.before.t1, "--herdr-tab", "t1"])
+  const cwd = decode(dir)
+  assert.equal(cwd, path.join(s.dir, "project 1"))
+  const [old] = await s.runs()
+  await s.type("t1", "/exit")
+  await s.launch.t1.done
+  // A shutdown can leave the previous launcher's file behind.
+  await fs.writeFile(path.join(s.home, "deck-tabs", old.owner + ".json"), JSON.stringify(old))
+  const wrongTab = s.start(path.basename(script), { HC_TERMINAL_ID: "t2" }, cwd, argv)
+  assert.equal(await wrongTab.done, 1)
+  assert.match(wrongTab.text, /restore tab changed/)
+  const restored = s.start(path.basename(script), { OSC7577_TOKEN: "simulated" }, cwd, argv)
+  await s.until(async () => (await s.runs()).some(r => r.owner === restored.pid && r.pid), "Deck registers restored tab")
+  await s.until(() => record.test(restored.text), "restored tab saves the next restart command")
+  await s.openPicker()
+  await s.see(/project 1 \u00b7 ready/)
+  s.press("\r")
+  await s.see("Y switch and reopen 1")
+  s.press("y")
+  await s.see("Resumed 1 of 1")
+  const starts = await s.starts("t1")
+  assert.deepEqual(starts.map(r => r.login), ["old", "old", "new"])
+  assert.ok(starts.every(r => r.cwd === cwd && r.id === s.before.t1))
+})
+
 test("B, Enter, Y switches once and reopens only the checked chats, in place", windows, async t => {
   const s = await setup(t, 3)
   await s.openPicker()

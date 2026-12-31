@@ -1247,7 +1247,15 @@ export async function run(argv, io = console, env = process.env, home = os.homed
     return 0
   }
   if (command === "resume") {
-    if (name) await resumeSession(paths.codexHome, name, env)
+    if (name && flags[0] === "--herdr-tab") {
+      const tab = flags[1]
+      if (!/^t[a-z0-9]+$/.test(tab) || (env.HC_TERMINAL_ID && env.HC_TERMINAL_ID !== tab))
+        throw new Error("Herdr restore tab changed. Reopen this chat from Deck.")
+      if (!process.stdin.isTTY || path.relative(path.join(home, ".codex-dashboard"), paths.codexHome))
+        throw new Error("Herdr restore requires an interactive terminal and the default Deck home")
+      // Herdr starts this command in the directory saved with the resume record.
+      await resumeSession(paths.codexHome, name, { ...env, HC_TERMINAL_ID: tab }, process.cwd())
+    } else if (name) await resumeSession(paths.codexHome, name, env)
     else await runTui(paths, fetchImpl)
     return 0
   }

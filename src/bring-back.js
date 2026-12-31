@@ -8,7 +8,7 @@ import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
 
 // Codex on Windows does not tell Herdr how to reopen its chat after a shutdown, so its launcher does (OSC 7577).
-const launcher = fileURLToPath(new URL("../bin/codex-isolated.js", import.meta.url))
+const launcher = fileURLToPath(new URL("../bin/codex-account.js", import.meta.url))
 const encode = (text) => Buffer.from(text).toString("base64")
 
 export function resumeSequence(token, pid, record, now = Date.now()) {
@@ -177,7 +177,10 @@ export function rememberChat(child, codexHome, env = process.env, stdout = proce
       const chat = pid && await currentChat(codexHome, pid, since)
       if (!ended && chat && chat.id !== last) {
         last = chat.id
-        stdout.write(resumeSequence(token, process.pid, { argv: [process.execPath, launcher, "resume", chat.id], cwd: chat.cwd }))
+        const argv = [process.execPath, launcher, "resume", chat.id]
+        // A restored terminal can start before its normal shell environment is ready.
+        if (/^t[a-z0-9]+$/.test(env.HC_TERMINAL_ID)) argv.push("--herdr-tab", env.HC_TERMINAL_ID)
+        stdout.write(resumeSequence(token, process.pid, { argv, cwd: chat.cwd }))
       }
     } catch { /* Codex matters more than reopening it. */ }
     if (!ended) timer = setTimeout(look, 5000).unref()
