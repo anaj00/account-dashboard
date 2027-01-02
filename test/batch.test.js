@@ -4,9 +4,9 @@ import fs from "node:fs/promises"
 import path from "node:path"
 import os from "node:os"
 import { randomUUID } from "node:crypto"
-import { blockers, busyReason, checkPlan, inspectTabs, isCodex, runLauncher, switchTabs, terminalDetails } from "../src/batch.js"
-import { openThreads, parseLsof, turnOpen } from "../src/bring-back.js"
-import { quotaBlockReason } from "../src/cli.js"
+import { blockers, busyReason, exitChat, checkPlan, inspectTabs, isCodex, runLauncher, switchTabs, terminalDetails } from "../src/batch.js"
+import { openThreads, parseLsof, startupSession, turnOpen } from "../src/bring-back.js"
+import { buildSwitchDashboard, quotaBlockReason } from "../src/cli.js"
 
 async function temporary(t) {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "deck batch "))
@@ -26,6 +26,28 @@ test("only a finished turn with no approval or busy helper may be asked to exit"
   assert.match(busyReason({ ...term("idle"), state: "finished" }), /closed/)
   assert.match(busyReason({ ...term("idle"), records: { child: { state: "working" } } }), /helper/)
   assert.equal(busyReason({ ...term("idle"), records: { child: { state: "done" } } }), null)
+})
+
+test("completed tabs require an empty prompt and the same finished turn at send", async () => {
+  const done = { address: row.tab, state: "live", turn: row.turn, foreground: { pid: row.pid },
+    status: { app: "codex", state: "done" } }
+  const screen = { complete: true, how: "screen", text: "› Ask Codex to do anything\n\nWorkspace\n← for agents" }
+  for (const changed of [null, { turn: 12 }, { foreground: { pid: 42 } },
+    { status: { app: "codex", state: "working" } }, { status: { app: "codex", state: "blocked" } },
+    { records: { helper: { state: "working" } } }]) {
+    let reads = 0
+    const sends = []
+    const run = () => exitChat(row.tab, row, async (cmd, ...args) => {
+      if (cmd === "get") return reads++ ? { ...done, ...changed } : done
+      if (cmd === "read") return screen
+      sends.push(args)
+    })
+    if (changed) await assert.rejects(run(), /changed/)
+    else await run()
+    assert.deepEqual(sends, changed ? [] : [[row.tab, "/exit", "--json"]])
+  }
+  for (const input of [{ ...screen, complete: false }, { ...screen, text: "› draft\n\nWorkspace\n← for agents" }, null])
+    await assert.rejects(exitChat(row.tab, row, async cmd => cmd === "get" ? done : input), /changed/)
 })
 
 test("unknown, denied and exhausted windows block the switch", () => {
@@ -68,7 +90,9 @@ test("reject duplicate threads, concurrent batches and lost quota", async t => {
   }, assert.fail), /no quota/)
 })
 
-for (const manual of [true, false]) test("launcher resumes once after " + (manual ? "manual error exit" : "idle exit"), { timeout: 6000 }, async t => {
+for (const mode of ["manual error", "idle", "unverified session"]) test("launcher resumes once after " + mode + " exit", { timeout: 6000 }, async t => {
+  const manual = mode !== "idle"
+  const manualExit = mode === "unverified session"
   const home = await temporary(t)
   const file = path.join(home, "deck-tabs", process.pid + ".json")
   let stop, ready, current, activated = 0, launches = 0, checks = 0
@@ -77,7 +101,7 @@ for (const manual of [true, false]) test("launcher resumes once after " + (manua
     launches++
     await register(process.pid)
     const run = JSON.parse(await fs.readFile(file, "utf8"))
-    current = { ...row, manual: manual && !resume, cwd: home, nonce: run.nonce }
+    current = { ...row, manualExit: manualExit && !resume, manual: manual && !resume, cwd: home, nonce: run.nonce }
     if (resume) {
       assert.equal(activated, 1)
       assert.equal(resume.id, row.id)
@@ -92,7 +116,7 @@ for (const manual of [true, false]) test("launcher resumes once after " + (manua
     const result = await switchTabs(home, [current], async () => { checks++ },
       async () => { assert.equal(current, null); activated++ },
       { inspect: async () => current ? [current] : [], exit: manual ? assert.fail : async () => stop(),
-        progress: text => { if (manual && text.includes("Click into t1")) stop() } })
+        progress: text => { if (manual && text.includes(manualExit ? "type /exit in t1" : "Click into t1")) stop() } })
     assert.match(result, /Resumed 1/)
     assert.equal(checks, 2)
     assert.equal(launches, 2)
@@ -212,7 +236,51 @@ test("Codex's own record shows whether a turn is open", async t => {
   assert.equal(await open(event("task_complete"), long, quoted), false)
   assert.equal(await open(event("task_started", new Date(when - 60000))), false, "left by a process that was killed")
   assert.equal(await open(quoted), false)
-  assert.equal(await turnOpen(home, id.replace(/1$/, "2"), 0), true, "missing record is not proof of rest")
+  assert.equal(await turnOpen(home, id.replace(/1$/, "2"), 0), null, "missing record is not proof of rest")
+})
+
+test("only an unused startup session from the same launch qualifies for automatic exit", async t => {
+  const home = await temporary(t)
+  const { DatabaseSync } = await import("node:sqlite")
+  const run = { pid: 77, since: Date.now() - 120000 }
+  const stamp = (run.since + 5000).toString(16).padStart(12, "0")
+  const extra = stamp.slice(0, 8) + "-" + stamp.slice(8) + "-7000-8000-000000000001"
+  const main = randomUUID()
+  const eligible = () => startupSession(home, extra, main, run)
+  assert.equal(await eligible(), false)
+  const state = new DatabaseSync(path.join(home, "state_1.sqlite"))
+  const logs = new DatabaseSync(path.join(home, "logs_1.sqlite"))
+  try {
+    state.exec("create table threads (id text); create table thread_spawn_edges (child_thread_id text, parent_thread_id text)")
+    state.prepare("insert into threads values (?)").run(main)
+    logs.exec("create table logs (id integer primary key, thread_id text, ts integer, target text, process_uuid text, level text)")
+    const log = (id, target) => logs.prepare("insert into logs values (null, ?, ?, ?, 'pid:77:test', 'INFO')").run(
+      id, Math.floor(run.since / 1000) + 6, target)
+    log(main, "resume")
+    log(extra, "codex_features::legacy")
+    log(extra, "codex_features::legacy")
+    assert.equal(await eligible(), false)
+    log(extra, "codex_core::session::mcp_refresh")
+    assert.equal(await eligible(), true)
+    assert.equal(await startupSession(home, extra, main, run, run.since + 7000), false)
+    assert.equal(await startupSession(home, extra, main, { ...run, pid: 78 }), false)
+    state.prepare("insert into thread_spawn_edges values (?, ?)").run(extra, main)
+    assert.equal(await eligible(), false)
+    state.exec("delete from thread_spawn_edges")
+    state.prepare("insert into threads values (?)").run(extra)
+    assert.equal(await eligible(), false)
+    state.prepare("delete from threads where id = ?").run(extra)
+    log(extra, "work")
+    assert.equal(await eligible(), false)
+  } finally { logs.close(); state.close() }
+})
+
+test("manual exit is explicit before confirmation and cannot silently replace a regular exit", () => {
+  const tab = { ...row, manual: true, manualExit: true }
+  assert.throws(() => checkPlan([{ ...row, manual: true }], [tab]), /Tabs changed/)
+  const screen = buildSwitchDashboard({ tabs: [tab], index: 0, name: "other" }, "", 90, 24)
+  assert.match(screen, /\/exit after Y/)
+  assert.match(screen, /Extra session has no saved record/)
 })
 
 test("lsof output maps open conversations to processes", () => {

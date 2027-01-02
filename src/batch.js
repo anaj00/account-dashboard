@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import { promisify } from "node:util"
-import { currentChat, openThreads, turnOpen, userChat } from "./bring-back.js"
+import { currentChat, openThreads, startupSession, turnOpen, userChat } from "./bring-back.js"
 
 const address = /^t[a-z0-9]+$/
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/
@@ -103,7 +103,7 @@ async function hc(...args) {
       timeout: args[0] === "send" ? 75000 : 10000, windowsHide: true, maxBuffer: 8 * 1024 * 1024,
     })
     if (args[0] === "ls") return JSON.parse(stdout).terminals
-    if (args[0] === "get") return JSON.parse(stdout)
+    if (args[0] === "get" || args[0] === "read") return JSON.parse(stdout)
   } catch (e) {
     let kind
     try { kind = JSON.parse(e.stderr).error.kind } catch { /* No structured reason. */ }
@@ -155,7 +155,17 @@ async function findChat(term, run, home, threads) {
   return label?.pid === pid ? chats.find(c => c.id === label.session) : null
 }
 
-async function describe(term, run, home, threads) {
+// A completed reply can remain "done" in hc even after the tab is read.
+// Only accept the empty Codex composer, never a draft or an unfamiliar screen.
+export function emptyComposer(screen) {
+  if (!screen?.complete || screen.how !== "screen" || typeof screen.text !== "string") return false
+  const lines = screen.text.trimEnd().split(/\r?\n/).slice(-6)
+  const prompt = lines.findLastIndex(line => line.trimStart().startsWith("›"))
+  return prompt >= 0 && lines[prompt].trim() === "› Ask Codex to do anything" &&
+    lines[prompt + 1]?.trim() === "" && lines.at(-1).includes("for agents")
+}
+
+async function describe(term, run, home, threads, query = hc) {
   const pid = term.foreground?.pid
   const row = { tab: run.tab, nonce: run.nonce, owner: run.owner, turn: term.turn, pid, manual: term.status?.state !== "idle" }
   const codex = process.platform === "win32" ? run.pid : pid
@@ -166,9 +176,22 @@ async function describe(term, run, home, threads) {
   if (row.problem) return row
   if (!row.id) return { ...row, problem: "no saved chat found. Type /exit there" }
   if (!await validDir(row.cwd)) return { ...row, problem: "chat folder is missing" }
-  if (await turnOpen(home, row.id, run.since)) return { ...row, problem: "working" }
-  for (const { id } of threads.filter(t => t.pid === codex && t.id !== row.id))
-    if (await turnOpen(home, id, run.since)) return { ...row, problem: "helper still working" }
+  if (await turnOpen(home, row.id, run.since) !== false) return { ...row, problem: "working" }
+  for (const { id } of threads.filter(t => t.pid === codex && t.id !== row.id)) {
+    const open = await turnOpen(home, id, run.since)
+    if (open) return { ...row, problem: "helper still working" }
+    if (open === null) {
+      const mainLocked = threads.some(t => t.pid === codex && t.id === row.id)
+      if (process.platform === "win32" && mainLocked && await startupSession(home, id, row.id, run)) continue
+      // Keep checking later threads for real work even when manual exit is required.
+      Object.assign(row, { manual: true, manualExit: true })
+    }
+  }
+  if (!row.manualExit && term.status.state === "done") {
+    const screen = await query("read", row.tab, "--json").catch(() => null)
+    if (emptyComposer(screen)) row.manual = false
+    else Object.assign(row, { manualExit: true, checkInput: true })
+  }
   return row
 }
 
@@ -197,7 +220,7 @@ export async function inspectTabs(home, io = {}) {
     if (mine.length === 1) {
       const codex = process.platform === "win32" ? mine[0].pid : pid
       if (codex) known.add(codex)
-      if (process.platform === "win32" || isCodex(term) || pid !== term.pid) rows.push(await describe(term, mine[0], home, threads))
+      if (process.platform === "win32" || isCodex(term) || pid !== term.pid) rows.push(await describe(term, mine[0], home, threads, io.query))
     } else if (mine.length || isCodex(term)) {
       if (pid) known.add(pid)
       rows.push({ tab: term.address, problem: "opened outside this Deck. /exit, quit Deck there, reopen" })
@@ -226,7 +249,7 @@ export function checkPlan(expected, actual) {
   const blocked = blockers(actual)
   if (blocked) throw new Error(blocked)
   if (expected.length !== actual.length || expected.some(row => !actual.some(other =>
-    ["tab", "nonce", "id", "cwd", "turn", "pid", "manual"].every(k => row[k] === other[k]))))
+    ["tab", "nonce", "id", "cwd", "turn", "pid", "manual", "manualExit"].every(k => row[k] === other[k]))))
     throw new Error("Tabs changed. Refresh and review again.")
 }
 
@@ -243,9 +266,24 @@ async function takeLock(lock, plan) {
   } finally { await fs.rm(temp, { force: true }) }
 }
 
+// hc has no --if done. Recheck the exact process, turn and composer immediately
+// before a normal send. Never force a send or submit a second Enter.
+export async function exitChat(tab, row, query = hc) {
+  const term = await query("get", tab, "--json")
+  const sameTurn = t => t.address === tab && t.foreground?.pid === row.pid &&
+    t.turn === row.turn && !busyReason(t) && isCodex(t)
+  const refuse = () => { throw Object.assign(new Error(tab + " changed. Refresh and review again."), { refused: true }) }
+  if (!sameTurn(term)) refuse()
+  if (term.status.state === "idle") return query("send", tab, "/exit", "--if", "idle", "--json")
+  if (term.status.state !== "done" || !emptyComposer(await query("read", tab, "--json"))) refuse()
+  const latest = await query("get", tab, "--json")
+  if (!sameTurn(latest) || latest.status.state !== "done") refuse()
+  return query("send", tab, "/exit", "--json")
+}
+
 export async function switchTabs(home, rows, verify, activate, io = {}) {
   const inspect = io.inspect ?? (() => inspectTabs(home))
-  const exit = io.exit ?? (tab => hc("send", tab, "/exit", "--if", "idle", "--json"))
+  const exit = io.exit ?? exitChat
   const limits = { manual: 60000, exit: 15000, back: 45000, ...io.limits }
   const dir = root(home)
   const lock = path.join(dir, "switch")
@@ -269,16 +307,17 @@ export async function switchTabs(home, rows, verify, activate, io = {}) {
     checkPlan(rows, await inspect())
     await write(path.join(dir, "last.json"), { rows: rows.map(({ tab, name, id, cwd, selected }) =>
       ({ tab, name, id, cwd, selected: Boolean(selected) })) })
-    // Herdr can only make a send conditional on "idle". Without that condition,
-    // /exit could land in a turn that just started. Wait for the tab to turn idle
-    // (as it can when a person opens it), or for the person to type /exit.
+    // Wait for explicit exits on uncertain sessions. Errors may return to idle.
     let manual = rows.filter(r => r.manual)
     for (const row of manual) asked.add(row)
     const deadline = Date.now() + limits.manual
     let shown
     while (manual.length) {
       const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000))
-      const prompt = "Click into " + manual.map(tabName).join(", ") + ". If it stays open, type /exit there. (" + left + "s)"
+      const uncertain = manual.filter(r => r.manualExit)
+      const prompt = uncertain.length
+        ? "Check for work, then type /exit in " + uncertain.map(tabName).join(", ") + " (" + left + "s)"
+        : "Click into " + manual.map(tabName).join(", ") + ". If it stays open, type /exit there. (" + left + "s)"
       if (prompt !== shown) io.progress?.(prompt)
       shown = prompt
       await sleep(250)
@@ -286,6 +325,7 @@ export async function switchTabs(home, rows, verify, activate, io = {}) {
       manual = manual.filter((_, i) => !done[i])
       const live = await inspect().catch(() => [])
       for (const row of manual) {
+        if (row.manualExit) continue
         if (!live.some(r => !r.problem && !r.manual && ["tab", "nonce", "id", "turn"].every(k => r[k] === row[k]))) continue
         row.manual = false
         asked.delete(row)
@@ -299,7 +339,7 @@ export async function switchTabs(home, rows, verify, activate, io = {}) {
       io.progress?.("Closing " + tabName(row) + ". Leave the tabs alone.")
       checkPlan(pending, await inspect())
       asked.add(row)
-      try { await exit(row.tab) } catch (e) {
+      try { await exit(row.tab, row) } catch (e) {
         if (!e.refused) throw e
         // The person may have typed /exit first.
         await sleep(1000)

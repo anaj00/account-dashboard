@@ -51,7 +51,8 @@ export async function userChat(codexHome, id) {
 // A turn left open before `since` belongs to an earlier process that was killed.
 export async function turnOpen(codexHome, id, since) {
   const file = await chatFile(codexHome, id)
-  if (!file) return true
+  // A lock can exist before Codex saves any session. Missing is not proof of rest.
+  if (!file) return null
   const handle = await fsp.open(file, "r")
   try {
     let end = (await handle.stat()).size
@@ -80,12 +81,38 @@ export async function turnOpen(codexHome, id, since) {
   }
 }
 
-async function openLogs(codexHome) {
-  const newest = (await fsp.readdir(codexHome)).map((file) => /^logs_(\d+)\.sqlite$/.exec(file)).filter(Boolean)
+async function openDatabase(codexHome, pattern) {
+  const newest = (await fsp.readdir(codexHome)).map(file => pattern.exec(file)).filter(Boolean)
     .sort((a, b) => b[1] - a[1])[0]
   if (!newest) return null
   const { DatabaseSync } = await import("node:sqlite")
   return new DatabaseSync(path.join(codexHome, newest[0]), { readOnly: true })
+}
+
+const openLogs = home => openDatabase(home, /^logs_(\d+)\.sqlite$/)
+
+// On Windows a resumed chat can also hold a never-used startup session.
+// Only recognize the startup signature alongside the locked, saved user chat.
+// Unknown schemas, new log targets and incomplete evidence keep manual exit.
+export async function startupSession(home, id, main, run, now = Date.now()) {
+  const created = parseInt(id.replaceAll("-", "").slice(0, 12), 16)
+  if (!(created >= run.since && created <= run.since + 15000 && now - created >= 60000)) return false
+  let state, logs
+  try {
+    state = await openDatabase(home, /^state_(\d+)\.sqlite$/)
+    if (!state || !state.prepare("select 1 from threads where id = ?").get(main) ||
+        state.prepare("select 1 from threads where id = ?").get(id) ||
+        state.prepare("select 1 from thread_spawn_edges where child_thread_id = ? or parent_thread_id = ?").get(id, id)) return false
+    logs = await openLogs(home)
+    const owner = logs?.prepare("select process_uuid from logs where thread_id = ? order by id desc limit 1").get(main)?.process_uuid
+    if (!owner?.startsWith("pid:" + run.pid + ":")) return false
+    const events = logs.prepare("select target, level, process_uuid, ts from logs where thread_id = ? limit 4").all(id)
+    return events.length === 3 && events.every(e => e.level === "INFO" && e.process_uuid === owner &&
+      e.ts >= Math.floor(run.since / 1000) && e.ts <= (run.since + 15000) / 1000) &&
+      events.filter(e => e.target === "codex_features::legacy").length === 2 &&
+      events.some(e => e.target === "codex_core::session::mcp_refresh")
+  } catch { return false }
+  finally { state?.close(); logs?.close() }
 }
 
 export function parseLsof(output) {

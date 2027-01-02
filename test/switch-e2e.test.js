@@ -92,6 +92,45 @@ async function setup(t, count) {
 }
 
 describe("Switch & Resume end to end", { concurrency: 3 }, () => {
+test("unsaved secondary lock waits for a manual exit and resumes the saved chat", windows, async t => {
+  const s = await setup(t, 1)
+  const [run] = await s.runs()
+  const extra = s.before.t1.slice(0, -1) + (s.before.t1.endsWith("0") ? "1" : "0")
+  const dir = path.join(s.home, "thread-writer-locks")
+  await fs.mkdir(dir, { recursive: true })
+  const { DatabaseSync } = await import("node:sqlite")
+  const db = new DatabaseSync(path.join(s.home, "logs_1.sqlite"))
+  db.prepare("insert into logs (ts, process_uuid, thread_id) values (?, ?, ?)").run(
+    Math.floor(Date.now() / 1000), "pid:" + run.pid + ":sim", extra)
+  db.close()
+  const holder = spawn("powershell.exe", ["-NoProfile", "-Command",
+    "$f=[IO.File]::Open($env:LOCK_FILE,'OpenOrCreate','ReadWrite','ReadWrite,Delete'); $f.Lock(0,[long]::MaxValue); 'ready'; [Console]::In.ReadLine()"],
+    { env: { ...process.env, LOCK_FILE: path.join(dir, extra + ".lock") }, stdio: ["pipe","pipe","ignore"], windowsHide: true })
+  const closed = new Promise(resolve => holder.once("exit", resolve))
+  try {
+    await new Promise(resolve => holder.stdout.once("data", resolve))
+    await s.openPicker()
+    await s.see("/exit after Y")
+    s.press("\r")
+    await s.see("Y switch and reopen 1")
+    s.press("y")
+    await s.see("type /exit in t1")
+    assert.equal(await s.login(), "old")
+    holder.stdin.end("\n")
+    await closed
+    // Even if the lock disappears, the user's manual-exit decision must stick.
+    await delay(900)
+    assert.equal((await s.events()).some(e => e[0] === "send"), false)
+    await s.type("t1", "/exit")
+    await s.see("Resumed 1 of 1")
+    assert.equal(await s.login(), "new")
+    assert.equal((await s.starts("t1"))[1].id, s.before.t1)
+  } finally {
+    if (!holder.stdin.writableEnded) holder.stdin.end("\n")
+    await closed
+  }
+})
+
 test("Windows reboot replays the saved Deck command and can switch the restored tab", windows, async t => {
   const s = await setup(t, 1)
   const record = /:argv=([^:]+):cwd=([^:]+):mac=/
@@ -173,7 +212,25 @@ test("busy tabs are all listed, nothing is touched, and Enter works once they fi
   assert.equal(await s.login(), "new")
 })
 
-test("finished tabs close when opened or when /exit is typed, then everything resumes", windows, async t => {
+test("one done and two idle chats switch after Y without a visit or manual exit", windows, async t => {
+  const s = await setup(t, 3)
+  await s.type("t1", "done")
+  await s.until(async () => await s.status("t1") === "done", "unread reply")
+  await s.openPicker()
+  assert.doesNotMatch(s.screen(), /click after Y|exit after Y|not ready/)
+  s.press("\r")
+  await s.see("Y switch and reopen 3")
+  s.press("y")
+  await s.see("Resumed 3 of 3 tabs")
+  for (const tab of ["t1", "t2", "t3"]) {
+    const starts = await s.starts(tab)
+    assert.equal(starts.length, 2)
+    assert.equal(starts[1].id, s.before[tab])
+    assert.equal(starts[1].login, "new")
+  }
+})
+
+test("done tabs close automatically while errors still require manual action", windows, async t => {
   const s = await setup(t, 3)
   for (const [tab, end, state] of [["t1", "fail", "error"], ["t2", "done", "done"]]) {
     await s.type(tab, "work")
@@ -184,10 +241,10 @@ test("finished tabs close when opened or when /exit is typed, then everything re
   await s.openPicker()
   assert.match(s.screen(), /\[x\] t1  project 1 · click after Y/)
   s.press("\r"); await s.see("Y switch"); s.press("y")
-  await s.see("Click into t1, t2")
+  await s.see("Click into t1.")
+  assert.match(s.screen(), /t2  project 2 · ready/)
   assert.equal((await s.events()).filter(e => e[0] === "send").length, 0, "nothing is sent until the person has acted")
-  await s.type("t2", "open")
-  await s.see(/Click into t1\./)
+  assert.equal(await s.status("t2"), "done")
   await s.type("t1", "/exit")
   await s.see("Resumed 3 of 3 tabs")
   assert.deepEqual((await s.events()).filter(e => e[0] === "send").map(e => e[1]), ["t2", "t3"])

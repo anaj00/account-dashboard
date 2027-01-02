@@ -688,10 +688,13 @@ export function buildSwitchDashboard({ tabs: rows, index, name, review, running 
   const closing = rows.length - chosen
   const [tone, summary] = running ? [info, "Switching. Leave these tabs alone."]
     : waiting ? [warning, `${waiting} of ${rows.length} tabs not ready. Nothing has been closed.`]
+      : rows.some(row => row.manualExit) ? [warning, "After Y, check marked tabs for work before typing /exit."]
       : rows.some((row) => row.manual) ? [warning, "After Y, click into the tabs marked “click after Y”."]
         : [info, `Reopens ${chosen} ${chosen === 1 ? "chat" : "chats"} on ${name}.${closing ? ` ${closing} will close and stay closed.` : " Save drafts first."}`]
   const current = rows[index]
   const detail = current?.problem ? [ansi(`1;${warning}`, "Why"), current.problem, 4]
+    : current?.checkInput ? [ansi(`1;${warning}`, "Why"), "Check the input and save any draft before exiting.", 4]
+    : current?.manualExit ? [ansi(`1;${warning}`, "Why"), "Extra session has no saved record. Check for work first.", 4]
     : current?.cwd ? [ansi(`1;${info}`, "Folder"), current.cwd, 7] : null
   const space = height - header.length - footer.length
   const roomy = space >= rows.length + 4
@@ -701,7 +704,7 @@ export function buildSwitchDashboard({ tabs: rows, index, name, review, running 
   body.push(...drawList(rows, index, space - body.length - (showDetail ? 1 : 0) - (roomy ? 1 : 0), (row, highlighted) => {
     const box = row.id ? row.selected ? "[x] " : "[ ] " : "    "
     const folder = row.cwd ? path.basename(row.cwd) || row.cwd : ""
-    const [state, stateTone] = row.problem ? ["not ready", warning] : row.manual ? ["click after Y", warning] : ["ready", success]
+    const [state, stateTone] = row.problem ? ["not ready", warning] : row.manualExit ? ["/exit after Y", warning] : row.manual ? ["click after Y", warning] : ["ready", success]
     // Emoji take two columns, so leave room for them in the highlighted row.
     const wide = (row.name?.match(/\p{Emoji_Presentation}/gu) ?? []).length
     return listRow(`${box}${row.name || row.tab + (folder ? `  ${folder}` : "")}`, state, highlighted, width - wide, "", stateTone)

@@ -57,11 +57,14 @@ if (role === "preload") {
     }), { address: "mac/t9", state: "live", agent: "codex", status: "working" }] }))
   } else if (command === "get") {
     console.log(JSON.stringify({ address: tab, state: "live", ...readTab(tab) }))
+  } else if (command === "read") {
+    console.log(JSON.stringify({ complete: true, how: "screen", text: "› Ask Codex to do anything\n\n  Workspace\n  ← for agents" }))
   } else if (command === "send") {
-    if (rest.join(" ") !== "/exit --if idle --json") throw new Error("Unexpected send: " + rest)
     const { status } = readTab(tab)
+    const expected = status?.state === "done" ? "/exit --json" : "/exit --if idle --json"
+    if (rest.join(" ") !== expected) throw new Error("Unexpected send: " + rest)
     log("send", tab, status?.state)
-    if (status?.state !== "idle") {
+    if (!["idle", "done"].includes(status?.state)) {
       console.error(JSON.stringify({ error: { kind: "status_mismatch", message: "no" } }))
       process.exit(10)
     }

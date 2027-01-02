@@ -101,12 +101,13 @@ On Windows, newly launched tabs save a Deck resume command for Herdr to replay a
 3. Press **Enter** to check again and review, then **Y** to confirm. Nothing is closed before Y.
 4. Leave the tabs alone. Deck closes the chats, changes the login once, and reopens each checked chat in the same tab and folder. No prompt is replayed, and neither are options from the original launch.
 
-Highlight a tab to see its folder, or why it is not ready.
+After Y, finished Codex replies with a verified empty prompt close automatically. Avoid typing in the tabs during the switch. Highlight a tab to see its folder, or why it is not ready. On Windows, Deck recognizes an unused startup lock alongside a saved chat after a minute. If it cannot verify the lock, it still asks for manual exit.
 
 | Tab shows | What to do |
 | --- | --- |
 | ready | Nothing |
-| click after Y | It finished a reply, or ended with an error, and has not returned to idle. After Y, open that tab. Deck closes it if it turns idle. If it stays open, type `/exit` there. You have 60 seconds. |
+| /exit after Y | Deck could not verify an extra session lock or an empty input. Save drafts and check for active work. After Y, type `/exit` in that tab only if safe. Deck waits up to 60 seconds and reopens it if checked. |
+| click after Y | It ended with an error and has not returned to idle. After Y, open that tab. Deck closes it if it turns idle. If it stays open, type `/exit` there. You have 60 seconds. |
 | not ready: working | Wait for it to finish, then press Enter |
 | not ready: waiting for your answer | Answer the question or approval in that tab |
 | not ready: opened outside this Deck | Type `/exit`, quit Deck in that tab if it is open, then reopen the chat |
